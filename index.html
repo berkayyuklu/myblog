@@ -52,6 +52,87 @@
     <script type="text/babel" data-presets="react-classic">
         const { useState, useEffect } = React;
 
+        // Firestore 1 MiB belgesinde metin ve yorumlar için pay bırakacak şekilde 800 KB sınır
+        const MAX_IMAGE_BYTES = 800 * 1024;
+
+        const getByteSize = (str) => new Blob([str]).size;
+
+        const isSafeImageUrl = (url) => {
+            if (!url) return true;
+            const trimmed = url.trim();
+            if (/^https?:\/\//i.test(trimmed)) return true;
+            if (/^data:image\/(webp|jpeg|jpg|png|gif);base64,/i.test(trimmed)) return true;
+            return false;
+        };
+
+        const compressImageToBase64 = (file) => {
+            return new Promise((resolve, reject) => {
+                const reader = new FileReader();
+                reader.onerror = () => reject(new Error('Dosya okunamadı.'));
+                reader.onload = (event) => {
+                    const img = new Image();
+                    img.onerror = () => reject(new Error('Görsel işlenemedi.'));
+                    img.onload = () => {
+                        const canvas = document.createElement('canvas');
+                        const ctx = canvas.getContext('2d');
+
+                        const testCanvas = document.createElement('canvas');
+                        testCanvas.width = 1;
+                        testCanvas.height = 1;
+                        const mimeType = testCanvas.toDataURL('image/webp').startsWith('data:image/webp')
+                            ? 'image/webp'
+                            : 'image/jpeg';
+
+                        let maxDim = 1600;
+                        let quality = 0.85;
+                        let result = '';
+
+                        for (let attempt = 0; attempt < 8; attempt++) {
+                            let width = img.width;
+                            let height = img.height;
+
+                            if (width > maxDim || height > maxDim) {
+                                if (width >= height) {
+                                    height = Math.round((height * maxDim) / width);
+                                    width = maxDim;
+                                } else {
+                                    width = Math.round((width * maxDim) / height);
+                                    height = maxDim;
+                                }
+                            }
+
+                            canvas.width = width;
+                            canvas.height = height;
+                            ctx.clearRect(0, 0, width, height);
+
+                            if (mimeType === 'image/jpeg') {
+                                ctx.fillStyle = '#FFFFFF';
+                                ctx.fillRect(0, 0, width, height);
+                            }
+
+                            ctx.drawImage(img, 0, 0, width, height);
+                            result = canvas.toDataURL(mimeType, quality);
+
+                            if (getByteSize(result) <= MAX_IMAGE_BYTES) {
+                                return resolve(result);
+                            }
+
+                            quality = Math.max(0.4, quality - 0.12);
+                            maxDim = Math.round(maxDim * 0.8);
+                        }
+
+                        if (getByteSize(result) <= MAX_IMAGE_BYTES) {
+                            resolve(result);
+                        } else {
+                            reject(new Error('Görsel sıkıştırılmasına rağmen veritabanı sınırının altına indirilemedi.'));
+                        }
+                    };
+                    img.src = event.target.result;
+                };
+                reader.readAsDataURL(file);
+            });
+        };
+
         const Icons = {
             Edit2: () => <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M17 3a2.828 2.828 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z"/></svg>,
             Trash2: () => <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>,
@@ -83,36 +164,63 @@
             const [commentText, setCommentText] = useState({});
             const [uploadMode, setUploadMode] = useState('url');
             const [isDragging, setIsDragging] = useState(false);
+            const [isCompressing, setIsCompressing] = useState(false);
+            const [isSubmitting, setIsSubmitting] = useState(false);
             const [expandedPost, setExpandedPost] = useState(null);
             const [fullscreenImage, setFullscreenImage] = useState(null);
             const [replyingTo, setReplyingTo] = useState(null);
             const [replyText, setReplyText] = useState({});
 
             useEffect(() => {
-                const unsubscribe = auth.onAuthStateChanged((user) => {
+                let unsubscribeUserDoc = null;
+                const unsubscribeAuth = auth.onAuthStateChanged((user) => {
+                    if (unsubscribeUserDoc) {
+                        unsubscribeUserDoc();
+                        unsubscribeUserDoc = null;
+                    }
                     if (user) {
-                        db.collection('users').doc(user.uid).get().then((doc) => {
-                            if (doc.exists) {
-                                setCurrentUser({ ...doc.data(), uid: user.uid });
+                        unsubscribeUserDoc = db.collection('users').doc(user.uid).onSnapshot(
+                            (doc) => {
+                                if (doc.exists) {
+                                    setCurrentUser({ ...doc.data(), uid: user.uid });
+                                }
+                            },
+                            (error) => {
+                                console.error('Kullanıcı bilgisi alınamadı:', error);
                             }
-                        });
+                        );
                     } else {
                         setCurrentUser(null);
                     }
                 });
-                return () => unsubscribe();
+                return () => {
+                    if (unsubscribeUserDoc) unsubscribeUserDoc();
+                    unsubscribeAuth();
+                };
             }, []);
 
             useEffect(() => {
-                const unsubscribe = db.collection('posts').orderBy('timestamp', 'desc').onSnapshot((snapshot) => {
-                    const postsData = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
-                    setPosts(postsData);
-                    setLoading(false);
-                });
+                const unsubscribe = db.collection('posts').orderBy('timestamp', 'desc').onSnapshot(
+                    (snapshot) => {
+                        const postsData = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+                        setPosts(postsData);
+                        setLoading(false);
+                    },
+                    (error) => {
+                        console.error('Gönderiler yüklenemedi:', error);
+                        setLoading(false);
+                    }
+                );
                 return () => unsubscribe();
             }, []);
 
             const featuredPosts = posts.filter(p => p.isFeatured);
+
+            useEffect(() => {
+                if (featuredPosts.length > 0 && currentSlide >= featuredPosts.length) {
+                    setCurrentSlide(0);
+                }
+            }, [featuredPosts.length, currentSlide]);
 
             useEffect(() => {
                 if (featuredPosts.length > 0) {
@@ -125,153 +233,280 @@
 
             const handleAuth = async () => {
                 setAuthError('');
+                const email = authForm.email.trim();
+                const password = authForm.password;
+                const username = authForm.username.trim();
+
+                if (!email || !password) {
+                    setAuthError('E-posta ve şifre alanları boş bırakılamaz');
+                    return;
+                }
+
+                if (authMode === 'register') {
+                    if (!username) {
+                        setAuthError('Kullanıcı adı boş bırakılamaz');
+                        return;
+                    }
+                    if (username.length > 40) {
+                        setAuthError('Kullanıcı adı en fazla 40 karakter olabilir');
+                        return;
+                    }
+                }
+
                 try {
                     if (authMode === 'login') {
-                        const userCredential = await auth.signInWithEmailAndPassword(authForm.email, authForm.password);
+                        await auth.signInWithEmailAndPassword(email, password);
                         setShowAuthModal(false);
                         setAuthForm({ username: '', password: '', email: '' });
                     } else {
-                        const userCredential = await auth.createUserWithEmailAndPassword(authForm.email, authForm.password);
-                        const isAdmin = authForm.email === 'admin@blog.com';
+                        const userCredential = await auth.createUserWithEmailAndPassword(email, password);
                         await db.collection('users').doc(userCredential.user.uid).set({
-                            username: authForm.username,
-                            email: authForm.email,
-                            isAdmin: isAdmin,
+                            username: username,
+                            email: email,
+                            isAdmin: false,
                             createdAt: firebase.firestore.FieldValue.serverTimestamp()
                         });
                         setShowAuthModal(false);
                         setAuthForm({ username: '', password: '', email: '' });
                     }
                 } catch (error) {
-                    if (error.code === 'auth/user-not-found' || error.code === 'auth/wrong-password') {
-                        setAuthError('Kullanıcı adı veya parola hatalı');
+                    if (
+                        error.code === 'auth/user-not-found' ||
+                        error.code === 'auth/wrong-password' ||
+                        error.code === 'auth/invalid-credential'
+                    ) {
+                        setAuthError('E-posta veya parola hatalı');
+                    } else if (error.code === 'auth/invalid-email') {
+                        setAuthError('Geçersiz e-posta adresi');
                     } else if (error.code === 'auth/email-already-in-use') {
                         setAuthError('Bu e-posta adresi zaten kullanılıyor');
                     } else if (error.code === 'auth/weak-password') {
                         setAuthError('Şifre en az 6 karakter olmalıdır');
+                    } else if (error.code === 'auth/too-many-requests') {
+                        setAuthError('Çok fazla deneme yapıldı. Lütfen biraz bekleyin');
                     } else {
-                        setAuthError(error.message);
+                        setAuthError('İşlem sırasında bir hata oluştu');
                     }
                 }
             };
 
-            const handleFileUpload = (file) => {
-                if (file && file.type.startsWith('image/')) {
-                    const reader = new FileReader();
-                    reader.onload = (e) => { setNewPost({ ...newPost, image: e.target.result }); };
-                    reader.readAsDataURL(file);
-                } else {
-                    alert('Lütfen geçerli bir resim dosyası seçin');
+            const handleFileUpload = async (file) => {
+                if (!file || !file.type.startsWith('image/') || file.type === 'image/svg+xml') {
+                    alert('Lütfen geçerli bir resim dosyası seçin (JPG, PNG, WebP, GIF).');
+                    return;
+                }
+                setIsCompressing(true);
+                try {
+                    const compressedImage = await compressImageToBase64(file);
+                    setNewPost((prev) => ({ ...prev, image: compressedImage }));
+                } catch (error) {
+                    console.error('Görsel sıkıştırma hatası:', error);
+                    alert(error.message || 'Görsel yüklenirken bir hata oluştu.');
+                } finally {
+                    setIsCompressing(false);
                 }
             };
 
             const handleDragOver = (e) => { e.preventDefault(); setIsDragging(true); };
             const handleDragLeave = (e) => { e.preventDefault(); setIsDragging(false); };
-            const handleDrop = (e) => { e.preventDefault(); setIsDragging(false); const file = e.dataTransfer.files[0]; handleFileUpload(file); };
+            const handleDrop = (e) => {
+                e.preventDefault();
+                setIsDragging(false);
+                const file = e.dataTransfer.files[0];
+                if (file) handleFileUpload(file);
+            };
 
             const handleLike = async (postId) => {
                 if (!currentUser) { alert('Beğenmek için giriş yapmalısınız!'); return; }
                 const post = posts.find(p => p.id === postId);
+                if (!post) return;
                 const likes = post.likes || [];
-                const newLikes = likes.includes(currentUser.uid) ? likes.filter(id => id !== currentUser.uid) : [...likes, currentUser.uid];
-                await db.collection('posts').doc(postId).update({ likes: newLikes });
+                const alreadyLiked = likes.includes(currentUser.uid);
+                try {
+                    await db.collection('posts').doc(postId).update({
+                        likes: alreadyLiked
+                            ? firebase.firestore.FieldValue.arrayRemove(currentUser.uid)
+                            : firebase.firestore.FieldValue.arrayUnion(currentUser.uid)
+                    });
+                } catch (error) {
+                    console.error('Beğeni hatası:', error);
+                    alert('Beğeni işlemi kaydedilemedi.');
+                }
             };
 
             const handleComment = async (postId) => {
-                if (!currentUser) { alert('Yorum yapmak için giriş yapmalısınz!'); return; }
-                if (!commentText[postId]?.trim()) return;
-                const post = posts.find(p => p.id === postId);
-                const comments = post.comments || [];
+                if (!currentUser) { alert('Yorum yapmak için giriş yapmalısınız!'); return; }
+                const text = commentText[postId]?.trim();
+                if (!text) return;
+                if (text.length > 1000) {
+                    alert('Yorum en fazla 1000 karakter olabilir.');
+                    return;
+                }
                 const newComment = {
-                    id: Date.now().toString(),
+                    id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
                     userId: currentUser.uid,
                     username: currentUser.username,
-                    text: commentText[postId],
+                    text: text,
                     date: new Date().toISOString(),
                     isAdminFavorite: false,
                     replies: []
                 };
-                await db.collection('posts').doc(postId).update({ comments: [...comments, newComment] });
-                setCommentText({ ...commentText, [postId]: '' });
+                try {
+                    await db.collection('posts').doc(postId).update({
+                        comments: firebase.firestore.FieldValue.arrayUnion(newComment)
+                    });
+                    setCommentText((prev) => ({ ...prev, [postId]: '' }));
+                } catch (error) {
+                    console.error('Yorum hatası:', error);
+                    alert('Yorum gönderilemedi.');
+                }
             };
 
             const handleReply = async (postId, commentId) => {
                 if (!currentUser) { alert('Yanıt vermek için giriş yapmalısınız!'); return; }
                 const replyKey = `${postId}-${commentId}`;
-                if (!replyText[replyKey]?.trim()) return;
+                const text = replyText[replyKey]?.trim();
+                if (!text) return;
+                if (text.length > 1000) {
+                    alert('Yanıt en fazla 1000 karakter olabilir.');
+                    return;
+                }
                 const post = posts.find(p => p.id === postId);
-                const comments = post.comments.map(c => {
+                if (!post) return;
+                const comments = (post.comments || []).map(c => {
                     if (c.id === commentId) {
                         const replies = c.replies || [];
                         return {
                             ...c,
                             replies: [...replies, {
-                                id: Date.now().toString(),
+                                id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
                                 userId: currentUser.uid,
                                 username: currentUser.username,
-                                text: replyText[replyKey],
+                                text: text,
                                 date: new Date().toISOString()
                             }]
                         };
                     }
                     return c;
                 });
-                await db.collection('posts').doc(postId).update({ comments });
-                setReplyText({ ...replyText, [replyKey]: '' });
-                setReplyingTo(null);
+                try {
+                    await db.collection('posts').doc(postId).update({ comments });
+                    setReplyText((prev) => ({ ...prev, [replyKey]: '' }));
+                    setReplyingTo(null);
+                } catch (error) {
+                    console.error('Yanıt hatası:', error);
+                    alert('Yanıt gönderilemedi.');
+                }
             };
 
             const toggleAdminFavorite = async (postId, commentId) => {
+                if (!currentUser?.isAdmin) return;
                 const post = posts.find(p => p.id === postId);
-                const comments = post.comments.map(c => c.id === commentId ? { ...c, isAdminFavorite: !c.isAdminFavorite } : c);
-                await db.collection('posts').doc(postId).update({ comments });
+                if (!post) return;
+                const comments = (post.comments || []).map(c => c.id === commentId ? { ...c, isAdminFavorite: !c.isAdminFavorite } : c);
+                try {
+                    await db.collection('posts').doc(postId).update({ comments });
+                } catch (error) {
+                    console.error('Favori hatası:', error);
+                }
             };
 
             const toggleReplyFavorite = async (postId, commentId, replyId) => {
+                if (!currentUser?.isAdmin) return;
                 const post = posts.find(p => p.id === postId);
-                const comments = post.comments.map(c => {
+                if (!post) return;
+                const comments = (post.comments || []).map(c => {
                     if (c.id === commentId) {
                         const replies = (c.replies || []).map(r => r.id === replyId ? { ...r, isAdminFavorite: !r.isAdminFavorite } : r);
                         return { ...c, replies };
                     }
                     return c;
                 });
-                await db.collection('posts').doc(postId).update({ comments });
+                try {
+                    await db.collection('posts').doc(postId).update({ comments });
+                } catch (error) {
+                    console.error('Yanıt favori hatası:', error);
+                }
             };
 
             const deleteReply = async (postId, commentId, replyId) => {
+                if (!currentUser?.isAdmin) return;
                 if (confirm('Bu yanıtı silmek istediğinizden emin misiniz?')) {
                     const post = posts.find(p => p.id === postId);
-                    const comments = post.comments.map(c => {
+                    if (!post) return;
+                    const comments = (post.comments || []).map(c => {
                         if (c.id === commentId) {
                             return { ...c, replies: (c.replies || []).filter(r => r.id !== replyId) };
                         }
                         return c;
                     });
-                    await db.collection('posts').doc(postId).update({ comments });
+                    try {
+                        await db.collection('posts').doc(postId).update({ comments });
+                    } catch (error) {
+                        console.error('Yanıt silme hatası:', error);
+                        alert('Yanıt silinemedi.');
+                    }
                 }
             };
 
             const deleteComment = async (postId, commentId) => {
+                if (!currentUser?.isAdmin) return;
                 if (confirm('Bu yorumu silmek istediğinizden emin misiniz?')) {
                     const post = posts.find(p => p.id === postId);
-                    const comments = post.comments.filter(c => c.id !== commentId);
-                    await db.collection('posts').doc(postId).update({ comments });
+                    if (!post) return;
+                    const comments = (post.comments || []).filter(c => c.id !== commentId);
+                    try {
+                        await db.collection('posts').doc(postId).update({ comments });
+                    } catch (error) {
+                        console.error('Yorum silme hatası:', error);
+                        alert('Yorum silinemedi.');
+                    }
                 }
             };
 
-            const handleShare = (post) => {
+            const handleShare = async (post) => {
                 if (navigator.share) {
-                    navigator.share({ title: post.title, text: post.content, url: window.location.href });
+                    try {
+                        await navigator.share({ title: post.title, text: post.content, url: window.location.href });
+                    } catch (error) {
+                        // Paylaşım kullanıcı tarafından iptal edildi
+                    }
+                } else if (navigator.clipboard) {
+                    try {
+                        await navigator.clipboard.writeText(window.location.href);
+                        alert('Bağlantı panoya kopyalandı!');
+                    } catch (error) {
+                        alert('Paylaşım özelliği bu tarayıcıda desteklenmiyor.');
+                    }
                 } else {
                     alert('Paylaşım özelliği bu tarayıcıda desteklenmiyor.');
                 }
             };
 
             const handleAddPost = async () => {
-                if (newPost.title && newPost.content) {
+                if (!currentUser?.isAdmin || isSubmitting || isCompressing) return;
+                if (!newPost.title.trim()) {
+                    alert('Lütfen bir başlık girin.');
+                    return;
+                }
+                const cleanImage = newPost.image ? newPost.image.trim() : '';
+                if (cleanImage && !isSafeImageUrl(cleanImage)) {
+                    alert('Lütfen geçerli bir görsel bağlantısı (https://...) girin.');
+                    return;
+                }
+                if (cleanImage && getByteSize(cleanImage) > MAX_IMAGE_BYTES) {
+                    alert('Görsel boyutu veritabanı sınırını aşıyor. Lütfen görseli Dosya Yükle alanından yeniden seçin.');
+                    return;
+                }
+
+                setIsSubmitting(true);
+                try {
                     await db.collection('posts').add({
-                        ...newPost,
+                        title: newPost.title.trim(),
+                        content: newPost.content.trim(),
+                        image: cleanImage,
+                        isFeatured: Boolean(newPost.isFeatured),
+                        showInFeed: Boolean(newPost.showInFeed),
                         authorId: currentUser.uid,
                         authorName: currentUser.username,
                         likes: [],
@@ -282,27 +517,72 @@
                     setNewPost({ title: '', content: '', image: '', isFeatured: false, showInFeed: true });
                     setShowAddModal(false);
                     setUploadMode('url');
+                } catch (error) {
+                    console.error('Gönderi yayınlama hatası:', error);
+                    alert('Gönderi yayınlanamadı: ' + error.message);
+                } finally {
+                    setIsSubmitting(false);
                 }
             };
 
             const handleUpdatePost = async () => {
-                if (editingPost && newPost.title && newPost.content) {
-                    await db.collection('posts').doc(editingPost.id).update(newPost);
+                if (!currentUser?.isAdmin || !editingPost || isSubmitting || isCompressing) return;
+                if (!newPost.title.trim()) {
+                    alert('Lütfen bir başlık girin.');
+                    return;
+                }
+                const cleanImage = newPost.image ? newPost.image.trim() : '';
+                if (cleanImage && !isSafeImageUrl(cleanImage)) {
+                    alert('Lütfen geçerli bir görsel bağlantısı (https://...) girin.');
+                    return;
+                }
+                if (cleanImage && getByteSize(cleanImage) > MAX_IMAGE_BYTES) {
+                    alert('Görsel boyutu veritabanı sınırını aşıyor. Lütfen görseli Dosya Yükle alanından yeniden seçin.');
+                    return;
+                }
+
+                setIsSubmitting(true);
+                try {
+                    await db.collection('posts').doc(editingPost.id).update({
+                        title: newPost.title.trim(),
+                        content: newPost.content.trim(),
+                        image: cleanImage,
+                        isFeatured: Boolean(newPost.isFeatured),
+                        showInFeed: Boolean(newPost.showInFeed)
+                    });
                     setEditingPost(null);
                     setNewPost({ title: '', content: '', image: '', isFeatured: false, showInFeed: true });
                     setUploadMode('url');
+                } catch (error) {
+                    console.error('Gönderi güncelleme hatası:', error);
+                    alert('Gönderi güncellenemedi: ' + error.message);
+                } finally {
+                    setIsSubmitting(false);
                 }
             };
 
             const handleDeletePost = async (id) => {
+                if (!currentUser?.isAdmin) return;
                 if (confirm('Bu gönderiyi silmek istediğinizden emin misiniz?')) {
-                    await db.collection('posts').doc(id).delete();
+                    try {
+                        await db.collection('posts').doc(id).delete();
+                    } catch (error) {
+                        console.error('Gönderi silme hatası:', error);
+                        alert('Gönderi silinemedi: ' + error.message);
+                    }
                 }
             };
 
             const openEditModal = (post) => {
                 setEditingPost(post);
-                setNewPost({ title: post.title, content: post.content, image: post.image, isFeatured: post.isFeatured, showInFeed: post.showInFeed });
+                setNewPost({
+                    title: post.title || '',
+                    content: post.content || '',
+                    image: post.image || '',
+                    isFeatured: Boolean(post.isFeatured),
+                    showInFeed: Boolean(post.showInFeed)
+                });
+                setUploadMode(post.image && post.image.startsWith('data:image/') ? 'upload' : 'url');
             };
 
             const nextSlide = () => { setCurrentSlide((prev) => (prev + 1) % featuredPosts.length); };
@@ -313,8 +593,13 @@
                     setExpandedPost(null);
                 } else {
                     setExpandedPost(postId);
-                    const post = posts.find(p => p.id === postId);
-                    await db.collection('posts').doc(postId).update({ views: (post.views || 0) + 1 });
+                    try {
+                        await db.collection('posts').doc(postId).update({
+                            views: firebase.firestore.FieldValue.increment(1)
+                        });
+                    } catch (error) {
+                        console.error('Görüntülenme güncellenemedi:', error);
+                    }
                 }
             };
 
@@ -354,12 +639,13 @@
                                 {featuredPosts.map((post, index) => {
                                     const offset = index - currentSlide;
                                     const isActive = offset === 0;
+                                    const safeImg = post.image && isSafeImageUrl(post.image) ? post.image : '';
                                     return (
                                         <div key={post.id} className={`absolute transition-all duration-700 ease-in-out ${isActive ? 'slide-enter' : ''}`} style={{ transform: `translateX(${offset * 100}%) scale(${isActive ? 1 : 0.85})`, opacity: Math.abs(offset) <= 1 ? (isActive ? 1 : 0.3) : 0, zIndex: isActive ? 20 : 10, width: '70%', maxWidth: '800px' }}>
                                             <div className="bg-white shadow-2xl rounded-lg overflow-hidden">
-                                                {post.image && (
-                                                    <div className="relative group cursor-pointer" onClick={() => setFullscreenImage(post.image)}>
-                                                        <img src={post.image} alt={post.title} className="w-full h-64 object-contain bg-gray-50 hover:opacity-90 transition-opacity" />
+                                                {safeImg && (
+                                                    <div className="relative group cursor-pointer" onClick={() => setFullscreenImage(safeImg)}>
+                                                        <img src={safeImg} alt={post.title} className="w-full h-64 object-contain bg-gray-50 hover:opacity-90 transition-opacity" />
                                                         <div className="absolute inset-0 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none">
                                                             <span className="bg-black bg-opacity-70 text-white px-4 py-2 rounded-full">🔍 Tam Ekran</span>
                                                         </div>
@@ -404,160 +690,164 @@
                             <p className="text-center text-gray-500 text-xl">Henüz gönderi yok. İlk gönderiyi ekleyin!</p>
                         )}
                         <div className="space-y-6">
-                            {posts.filter(p => p.showInFeed).map(post => (
-                                <div key={post.id} className="bg-white border border-gray-200 rounded-lg overflow-hidden">
-                                    <div onClick={() => toggleExpandPost(post.id)} className="cursor-pointer hover:bg-gray-50 transition-colors">
-                                        <div className="flex gap-4 p-4">
-                                            {post.image && (
-                                                <div className="relative group cursor-pointer" onClick={(e) => { e.stopPropagation(); setFullscreenImage(post.image); }}>
-                                                    <img src={post.image} alt={post.title} className="w-32 h-32 object-cover rounded hover:opacity-80 transition-opacity" />
-                                                    <div className="absolute inset-0 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity">
-                                                        <span className="bg-black bg-opacity-70 text-white px-2 py-1 rounded text-xs">🔍</span>
+                            {posts.filter(p => p.showInFeed).map(post => {
+                                const safeImg = post.image && isSafeImageUrl(post.image) ? post.image : '';
+                                return (
+                                    <div key={post.id} className="bg-white border border-gray-200 rounded-lg overflow-hidden">
+                                        <div onClick={() => toggleExpandPost(post.id)} className="cursor-pointer hover:bg-gray-50 transition-colors">
+                                            <div className="flex gap-4 p-4">
+                                                {safeImg && (
+                                                    <div className="relative group cursor-pointer" onClick={(e) => { e.stopPropagation(); setFullscreenImage(safeImg); }}>
+                                                        <img src={safeImg} alt={post.title} className="w-32 h-32 object-cover rounded hover:opacity-80 transition-opacity" />
+                                                        <div className="absolute inset-0 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity">
+                                                            <span className="bg-black bg-opacity-70 text-white px-2 py-1 rounded text-xs">🔍</span>
+                                                        </div>
                                                     </div>
-                                                </div>
-                                            )}
-                                            <div className="flex-1">
-                                                <h3 className="text-2xl text-black mb-2">{post.title}</h3>
-                                                <p className="text-gray-600 mb-2 line-clamp-2">{post.content}</p>
-                                                <div className="flex items-center gap-4 text-sm text-gray-500">
-                                                    <span className="flex items-center gap-1"><Icons.Heart filled={false} /> {(post.likes || []).length}</span>
-                                                    <span className="flex items-center gap-1"><Icons.MessageCircle /> {(post.comments || []).length}</span>
-                                                    <span className="flex items-center gap-1"><Icons.Eye /> {post.views || 0}</span>
-                                                    <span>@{post.authorName}</span>
+                                                )}
+                                                <div className="flex-1">
+                                                    <h3 className="text-2xl text-black mb-2">{post.title}</h3>
+                                                    <p className="text-gray-600 mb-2 line-clamp-2">{post.content}</p>
+                                                    <div className="flex items-center gap-4 text-sm text-gray-500">
+                                                        <span className="flex items-center gap-1"><Icons.Heart filled={false} /> {(post.likes || []).length}</span>
+                                                        <span className="flex items-center gap-1"><Icons.MessageCircle /> {(post.comments || []).length}</span>
+                                                        <span className="flex items-center gap-1"><Icons.Eye /> {post.views || 0}</span>
+                                                        <span>@{post.authorName}</span>
+                                                    </div>
                                                 </div>
                                             </div>
                                         </div>
-                                    </div>
 
-                                    {expandedPost === post.id && (
-                                        <div className="border-t border-gray-200">
-                                            <div className="grid md:grid-cols-2 gap-6 p-6">
-                                                <div>
-                                                    {post.image && (
-                                                        <div className="relative group">
-                                                            <img 
-                                                                src={post.image} 
-                                                                alt={post.title} 
-                                                                className="w-full h-64 object-cover rounded mb-4 cursor-pointer hover:opacity-90 transition-opacity" 
-                                                                onClick={() => setFullscreenImage(post.image)}
-                                                            />
-                                                            <div className="absolute inset-0 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none">
-                                                                <span className="bg-black bg-opacity-70 text-white px-4 py-2 rounded-full text-sm">🔍 Tam Ekran</span>
+                                        {expandedPost === post.id && (
+                                            <div className="border-t border-gray-200">
+                                                <div className="grid md:grid-cols-2 gap-6 p-6">
+                                                    <div>
+                                                        {safeImg && (
+                                                            <div className="relative group">
+                                                                <img 
+                                                                    src={safeImg} 
+                                                                    alt={post.title} 
+                                                                    className="w-full h-64 object-cover rounded mb-4 cursor-pointer hover:opacity-90 transition-opacity" 
+                                                                    onClick={() => setFullscreenImage(safeImg)}
+                                                                />
+                                                                <div className="absolute inset-0 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none">
+                                                                    <span className="bg-black bg-opacity-70 text-white px-4 py-2 rounded-full text-sm">🔍 Tam Ekran</span>
+                                                                </div>
                                                             </div>
+                                                        )}
+                                                        <p className="text-gray-700 mb-6">{post.content}</p>
+                                                        <div className="flex items-center gap-4 mb-4 pb-4 border-b border-gray-200">
+                                                            <button onClick={(e) => { e.stopPropagation(); handleLike(post.id); }} className="flex items-center gap-1 text-gray-700 hover:text-red-500 transition-colors">
+                                                                <Icons.Heart filled={currentUser && (post.likes || []).includes(currentUser.uid)} /> <span>{(post.likes || []).length}</span>
+                                                            </button>
+                                                            <span className="flex items-center gap-1 text-gray-700"><Icons.MessageCircle /> <span>{(post.comments || []).length}</span></span>
+                                                            <span className="flex items-center gap-1 text-gray-700"><Icons.Eye /> <span>{post.views || 0}</span></span>
+                                                            <button onClick={(e) => { e.stopPropagation(); handleShare(post); }} className="flex items-center gap-1 text-gray-700 hover:text-green-500 transition-colors ml-auto">
+                                                                <Icons.Share2 />
+                                                            </button>
                                                         </div>
-                                                    )}
-                                                    <p className="text-gray-700 mb-6">{post.content}</p>
-                                                    <div className="flex items-center gap-4 mb-4 pb-4 border-b border-gray-200">
-                                                        <button onClick={(e) => { e.stopPropagation(); handleLike(post.id); }} className="flex items-center gap-1 text-gray-700 hover:text-red-500 transition-colors">
-                                                            <Icons.Heart filled={currentUser && (post.likes || []).includes(currentUser.uid)} /> <span>{(post.likes || []).length}</span>
-                                                        </button>
-                                                        <span className="flex items-center gap-1 text-gray-700"><Icons.MessageCircle /> <span>{(post.comments || []).length}</span></span>
-                                                        <span className="flex items-center gap-1 text-gray-700"><Icons.Eye /> <span>{post.views || 0}</span></span>
-                                                        <button onClick={(e) => { e.stopPropagation(); handleShare(post); }} className="flex items-center gap-1 text-gray-700 hover:text-green-500 transition-colors ml-auto">
-                                                            <Icons.Share2 />
-                                                        </button>
+                                                        {currentUser?.isAdmin && (
+                                                            <div className="flex gap-2">
+                                                                <button onClick={(e) => { e.stopPropagation(); openEditModal(post); }} className="flex items-center gap-1 bg-black text-white px-3 py-2 rounded hover:bg-gray-800 transition-colors text-sm">
+                                                                    <Icons.Edit2 /> Düzenle
+                                                                </button>
+                                                                <button onClick={(e) => { e.stopPropagation(); handleDeletePost(post.id); }} className="flex items-center gap-1 bg-gray-800 text-white px-3 py-2 rounded hover:bg-gray-700 transition-colors text-sm">
+                                                                    <Icons.Trash2 /> Sil
+                                                                </button>
+                                                            </div>
+                                                        )}
                                                     </div>
-                                                    {currentUser?.isAdmin && (
-                                                        <div className="flex gap-2">
-                                                            <button onClick={(e) => { e.stopPropagation(); openEditModal(post); }} className="flex items-center gap-1 bg-black text-white px-3 py-2 rounded hover:bg-gray-800 transition-colors text-sm">
-                                                                <Icons.Edit2 /> Düzenle
-                                                            </button>
-                                                            <button onClick={(e) => { e.stopPropagation(); handleDeletePost(post.id); }} className="flex items-center gap-1 bg-gray-800 text-white px-3 py-2 rounded hover:bg-gray-700 transition-colors text-sm">
-                                                                <Icons.Trash2 /> Sil
-                                                            </button>
-                                                        </div>
-                                                    )}
-                                                </div>
 
-                                                <div>
-                                                    <h4 className="text-xl text-black mb-4">Yorumlar ({(post.comments || []).length})</h4>
-                                                    <div className="space-y-3 mb-4 max-h-96 overflow-y-auto">
-                                                        {(post.comments || []).map(comment => (
-                                                            <div key={comment.id}>
-                                                                <div className="bg-gray-50 p-3 rounded">
-                                                                    <div className="flex items-start justify-between mb-1">
-                                                                        <span className="font-bold text-black">{comment.username}</span>
-                                                                        <div className="flex items-center gap-2">
-                                                                            {currentUser?.isAdmin && (
-                                                                                <>
-                                                                                    <button onClick={() => toggleAdminFavorite(post.id, comment.id)} className="hover:scale-110 transition-transform">
-                                                                                        <Icons.Heart filled={comment.isAdminFavorite} isGold={comment.isAdminFavorite} />
-                                                                                    </button>
-                                                                                    <button onClick={() => deleteComment(post.id, comment.id)} className="text-red-600 hover:text-red-800">
-                                                                                        <Icons.Trash2 />
-                                                                                    </button>
-                                                                                </>
-                                                                            )}
-                                                                            {comment.isAdminFavorite && <span className="text-xs" style={{color: '#FFD700'}}>★ Admin Favorisi</span>}
+                                                    <div>
+                                                        <h4 className="text-xl text-black mb-4">Yorumlar ({(post.comments || []).length})</h4>
+                                                        <div className="space-y-3 mb-4 max-h-96 overflow-y-auto">
+                                                            {(post.comments || []).map(comment => (
+                                                                <div key={comment.id}>
+                                                                    <div className="bg-gray-50 p-3 rounded">
+                                                                        <div className="flex items-start justify-between mb-1">
+                                                                            <span className="font-bold text-black">{comment.username}</span>
+                                                                            <div className="flex items-center gap-2">
+                                                                                {currentUser?.isAdmin && (
+                                                                                    <>
+                                                                                        <button onClick={() => toggleAdminFavorite(post.id, comment.id)} className="hover:scale-110 transition-transform">
+                                                                                            <Icons.Heart filled={comment.isAdminFavorite} isGold={comment.isAdminFavorite} />
+                                                                                        </button>
+                                                                                        <button onClick={() => deleteComment(post.id, comment.id)} className="text-red-600 hover:text-red-800">
+                                                                                            <Icons.Trash2 />
+                                                                                        </button>
+                                                                                    </>
+                                                                                )}
+                                                                                {comment.isAdminFavorite && <span className="text-xs" style={{color: '#FFD700'}}>★ Admin Favorisi</span>}
+                                                                            </div>
                                                                         </div>
+                                                                        <p className="text-gray-700 text-sm mb-2">{comment.text}</p>
+                                                                        {currentUser && (
+                                                                            <button 
+                                                                                onClick={() => setReplyingTo(replyingTo === comment.id ? null : comment.id)} 
+                                                                                className="text-xs text-blue-600 hover:text-blue-800"
+                                                                            >
+                                                                                💬 Yanıtla
+                                                                            </button>
+                                                                        )}
                                                                     </div>
-                                                                    <p className="text-gray-700 text-sm mb-2">{comment.text}</p>
-                                                                    {currentUser && (
-                                                                        <button 
-                                                                            onClick={() => setReplyingTo(replyingTo === comment.id ? null : comment.id)} 
-                                                                            className="text-xs text-blue-600 hover:text-blue-800"
-                                                                        >
-                                                                            💬 Yanıtla
-                                                                        </button>
+                                                                    
+                                                                    {(comment.replies || []).length > 0 && (
+                                                                        <div className="ml-8 mt-2 space-y-2">
+                                                                            {comment.replies.map(reply => (
+                                                                                <div key={reply.id} className="bg-blue-50 p-2 rounded text-sm">
+                                                                                    <div className="flex items-start justify-between">
+                                                                                        <div className="flex-1">
+                                                                                            <span className="font-bold text-black">{reply.username}:</span>
+                                                                                            <span className="text-gray-700 ml-2">{reply.text}</span>
+                                                                                        </div>
+                                                                                        {currentUser?.isAdmin && (
+                                                                                            <div className="flex items-center gap-1 ml-2">
+                                                                                                <button onClick={() => toggleReplyFavorite(post.id, comment.id, reply.id)} className="hover:scale-110 transition-transform">
+                                                                                                    <Icons.Heart filled={reply.isAdminFavorite} isGold={reply.isAdminFavorite} />
+                                                                                                </button>
+                                                                                                <button onClick={() => deleteReply(post.id, comment.id, reply.id)} className="text-red-600 hover:text-red-800">
+                                                                                                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
+                                                                                                </button>
+                                                                                                {reply.isAdminFavorite && <span className="text-xs" style={{color: '#FFD700'}}>★</span>}
+                                                                                            </div>
+                                                                                        )}
+                                                                                    </div>
+                                                                                </div>
+                                                                            ))}
+                                                                        </div>
+                                                                    )}
+
+                                                                    {replyingTo === comment.id && currentUser && (
+                                                                        <div className="ml-8 mt-2 flex gap-2">
+                                                                            <input 
+                                                                                type="text" 
+                                                                                maxLength={1000}
+                                                                                value={replyText[`${post.id}-${comment.id}`] || ''} 
+                                                                                onChange={(e) => setReplyText({ ...replyText, [`${post.id}-${comment.id}`]: e.target.value })} 
+                                                                                onKeyDown={(e) => e.key === 'Enter' && handleReply(post.id, comment.id)} 
+                                                                                placeholder="Yanıt yaz..." 
+                                                                                className="flex-1 px-3 py-1 border border-gray-300 rounded focus:outline-none focus:ring-2 focus:ring-blue-500 text-sm" 
+                                                                                autoFocus
+                                                                            />
+                                                                            <button onClick={() => handleReply(post.id, comment.id)} className="bg-blue-600 text-white px-3 py-1 rounded hover:bg-blue-700 transition-colors text-sm">Gönder</button>
+                                                                            <button onClick={() => setReplyingTo(null)} className="bg-gray-200 text-gray-700 px-3 py-1 rounded hover:bg-gray-300 transition-colors text-sm">İptal</button>
+                                                                        </div>
                                                                     )}
                                                                 </div>
-                                                                
-                                                                {(comment.replies || []).length > 0 && (
-                                                                    <div className="ml-8 mt-2 space-y-2">
-                                                                        {comment.replies.map(reply => (
-                                                                            <div key={reply.id} className="bg-blue-50 p-2 rounded text-sm">
-                                                                                <div className="flex items-start justify-between">
-                                                                                    <div className="flex-1">
-                                                                                        <span className="font-bold text-black">{reply.username}:</span>
-                                                                                        <span className="text-gray-700 ml-2">{reply.text}</span>
-                                                                                    </div>
-                                                                                    {currentUser?.isAdmin && (
-                                                                                        <div className="flex items-center gap-1 ml-2">
-                                                                                            <button onClick={() => toggleReplyFavorite(post.id, comment.id, reply.id)} className="hover:scale-110 transition-transform">
-                                                                                                <Icons.Heart filled={reply.isAdminFavorite} isGold={reply.isAdminFavorite} />
-                                                                                            </button>
-                                                                                            <button onClick={() => deleteReply(post.id, comment.id, reply.id)} className="text-red-600 hover:text-red-800">
-                                                                                                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
-                                                                                            </button>
-                                                                                            {reply.isAdminFavorite && <span className="text-xs" style={{color: '#FFD700'}}>★</span>}
-                                                                                        </div>
-                                                                                    )}
-                                                                                </div>
-                                                                            </div>
-                                                                        ))}
-                                                                    </div>
-                                                                )}
-
-                                                                {replyingTo === comment.id && currentUser && (
-                                                                    <div className="ml-8 mt-2 flex gap-2">
-                                                                        <input 
-                                                                            type="text" 
-                                                                            value={replyText[`${post.id}-${comment.id}`] || ''} 
-                                                                            onChange={(e) => setReplyText({ ...replyText, [`${post.id}-${comment.id}`]: e.target.value })} 
-                                                                            onKeyPress={(e) => e.key === 'Enter' && handleReply(post.id, comment.id)} 
-                                                                            placeholder="Yanıt yaz..." 
-                                                                            className="flex-1 px-3 py-1 border border-gray-300 rounded focus:outline-none focus:ring-2 focus:ring-blue-500 text-sm" 
-                                                                            autoFocus
-                                                                        />
-                                                                        <button onClick={() => handleReply(post.id, comment.id)} className="bg-blue-600 text-white px-3 py-1 rounded hover:bg-blue-700 transition-colors text-sm">Gönder</button>
-                                                                        <button onClick={() => setReplyingTo(null)} className="bg-gray-200 text-gray-700 px-3 py-1 rounded hover:bg-gray-300 transition-colors text-sm">İptal</button>
-                                                                    </div>
-                                                                )}
-                                                            </div>
-                                                        ))}
-                                                    </div>
-                                                    {currentUser && (
-                                                        <div className="flex gap-2">
-                                                            <input type="text" value={commentText[post.id] || ''} onChange={(e) => setCommentText({ ...commentText, [post.id]: e.target.value })} onKeyPress={(e) => e.key === 'Enter' && handleComment(post.id)} placeholder="Yorum yap..." className="flex-1 px-3 py-2 border border-gray-300 rounded focus:outline-none focus:ring-2 focus:ring-black" />
-                                                            <button onClick={() => handleComment(post.id)} className="bg-black text-white px-4 py-2 rounded hover:bg-gray-800 transition-colors">Gönder</button>
+                                                            ))}
                                                         </div>
-                                                    )}
+                                                        {currentUser && (
+                                                            <div className="flex gap-2">
+                                                                <input type="text" maxLength={1000} value={commentText[post.id] || ''} onChange={(e) => setCommentText({ ...commentText, [post.id]: e.target.value })} onKeyDown={(e) => e.key === 'Enter' && handleComment(post.id)} placeholder="Yorum yap..." className="flex-1 px-3 py-2 border border-gray-300 rounded focus:outline-none focus:ring-2 focus:ring-black" />
+                                                                <button onClick={() => handleComment(post.id)} className="bg-black text-white px-4 py-2 rounded hover:bg-gray-800 transition-colors">Gönder</button>
+                                                            </div>
+                                                        )}
+                                                    </div>
                                                 </div>
                                             </div>
-                                        </div>
-                                    )}
-                                </div>
-                            ))}
+                                        )}
+                                    </div>
+                                );
+                            })}
                         </div>
                     </main>
 
@@ -593,9 +883,9 @@
                                 </div>
                                 {authError && <div className="mb-4 p-3 bg-red-100 border border-red-400 text-red-700 rounded">{authError}</div>}
                                 <div className="space-y-4">
-                                    {authMode === 'register' && <input type="text" value={authForm.username} onChange={(e) => setAuthForm({ ...authForm, username: e.target.value })} placeholder="Kullanıcı Adı" className="w-full px-4 py-2 border border-gray-300 rounded focus:outline-none focus:ring-2 focus:ring-black" />}
+                                    {authMode === 'register' && <input type="text" maxLength={40} value={authForm.username} onChange={(e) => setAuthForm({ ...authForm, username: e.target.value })} placeholder="Kullanıcı Adı" className="w-full px-4 py-2 border border-gray-300 rounded focus:outline-none focus:ring-2 focus:ring-black" />}
                                     <input type="email" value={authForm.email} onChange={(e) => setAuthForm({ ...authForm, email: e.target.value })} placeholder="E-posta" className="w-full px-4 py-2 border border-gray-300 rounded focus:outline-none focus:ring-2 focus:ring-black" />
-                                    <input type="password" value={authForm.password} onChange={(e) => setAuthForm({ ...authForm, password: e.target.value })} onKeyPress={(e) => e.key === 'Enter' && handleAuth()} placeholder="Şifre (min 6 karakter)" className="w-full px-4 py-2 border border-gray-300 rounded focus:outline-none focus:ring-2 focus:ring-black" />
+                                    <input type="password" value={authForm.password} onChange={(e) => setAuthForm({ ...authForm, password: e.target.value })} onKeyDown={(e) => e.key === 'Enter' && handleAuth()} placeholder="Şifre (min 6 karakter)" className="w-full px-4 py-2 border border-gray-300 rounded focus:outline-none focus:ring-2 focus:ring-black" />
                                     <button onClick={handleAuth} className="w-full bg-black text-white py-3 rounded hover:bg-gray-800 transition-colors">{authMode === 'login' ? 'Giriş Yap' : 'Kayıt Ol'}</button>
                                     <button onClick={() => { setAuthMode(authMode === 'login' ? 'register' : 'login'); setAuthError(''); }} className="w-full text-gray-600 hover:text-black transition-colors">{authMode === 'login' ? 'Hesabın yok mu? Kayıt ol' : 'Zaten hesabın var mı? Giriş yap'}</button>
                                 </div>
@@ -630,7 +920,15 @@
                                         <button onClick={() => setUploadMode('upload')} className={`flex items-center gap-2 px-4 py-2 rounded transition-colors ${uploadMode === 'upload' ? 'bg-black text-white' : 'bg-gray-100 text-black hover:bg-gray-200'}`}>Dosya Yükle</button>
                                     </div>
 
-                                    {uploadMode === 'url' && <input type="text" value={newPost.image} onChange={(e) => setNewPost({ ...newPost, image: e.target.value })} placeholder="Görsel URL" className="w-full px-4 py-2 border border-gray-300 rounded focus:outline-none focus:ring-2 focus:ring-black" />}
+                                    {uploadMode === 'url' && (
+                                        <input
+                                            type="text"
+                                            value={newPost.image.startsWith('data:image/') ? '' : newPost.image}
+                                            onChange={(e) => setNewPost({ ...newPost, image: e.target.value })}
+                                            placeholder="Görsel URL"
+                                            className="w-full px-4 py-2 border border-gray-300 rounded focus:outline-none focus:ring-2 focus:ring-black"
+                                        />
+                                    )}
 
                                     {uploadMode === 'upload' && (
                                         <div onDragOver={handleDragOver} onDragLeave={handleDragLeave} onDrop={handleDrop} className={`border-2 border-dashed rounded-lg p-8 text-center transition-colors ${isDragging ? 'border-black bg-gray-50' : 'border-gray-300'}`}>
@@ -639,19 +937,33 @@
                                             <p className="text-gray-500 text-sm mb-4">veya</p>
                                             <label className="bg-black text-white px-6 py-2 rounded cursor-pointer hover:bg-gray-800 transition-colors inline-block">
                                                 Dosya Seç
-                                                <input type="file" accept="image/*" onChange={(e) => handleFileUpload(e.target.files[0])} className="hidden" />
+                                                <input
+                                                    type="file"
+                                                    accept="image/jpeg,image/png,image/webp,image/gif"
+                                                    onChange={(e) => {
+                                                        if (e.target.files[0]) handleFileUpload(e.target.files[0]);
+                                                        e.target.value = '';
+                                                    }}
+                                                    className="hidden"
+                                                />
                                             </label>
                                         </div>
                                     )}
 
-                                    {newPost.image && (
+                                    {newPost.image && isSafeImageUrl(newPost.image) && (
                                         <div className="relative">
                                             <img src={newPost.image} alt="Önizleme" className="w-full rounded max-h-64 object-cover" />
                                             <button onClick={() => setNewPost({ ...newPost, image: '' })} className="absolute top-2 right-2 bg-red-600 text-white p-2 rounded-full hover:bg-red-700 transition-colors"><Icons.X /></button>
                                         </div>
                                     )}
                                     
-                                    <button onClick={editingPost ? handleUpdatePost : handleAddPost} className="w-full bg-black text-white py-3 rounded hover:bg-gray-800 transition-colors">{editingPost ? 'Güncelle' : 'Yayınla'}</button>
+                                    <button
+                                        onClick={editingPost ? handleUpdatePost : handleAddPost}
+                                        disabled={isSubmitting || isCompressing}
+                                        className="w-full bg-black text-white py-3 rounded hover:bg-gray-800 transition-colors disabled:opacity-50"
+                                    >
+                                        {isCompressing ? 'Görsel sıkıştırılıyor...' : isSubmitting ? 'Kaydediliyor...' : (editingPost ? 'Güncelle' : 'Yayınla')}
+                                    </button>
                                 </div>
                             </div>
                         </div>
@@ -660,7 +972,7 @@
             );
         }
 
-        ReactDOM.render(<ModernBlog />, document.getElementById('root'));
+        ReactDOM.createRoot(document.getElementById('root')).render(<ModernBlog />);
     </script>
 </body>
 </html>
