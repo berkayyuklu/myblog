@@ -10,7 +10,7 @@
       gtag('config', 'G-DRQNTPPRFH');
     </script>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
     <title>Berkay Yüklü | Blog</title>
     <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-app-compat.js"></script>
     <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore-compat.js"></script>
@@ -27,6 +27,11 @@
         :root {
             --font-heading: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
             --font-body: 'Source Sans 3', -apple-system, BlinkMacSystemFont, sans-serif;
+        }
+
+        html, body {
+            overflow-x: hidden;
+            width: 100%;
         }
 
         body {
@@ -81,8 +86,7 @@
         .animate-fadeUp { animation: fadeUp 0.32s cubic-bezier(0.16, 1, 0.3, 1) both; }
         .animate-heroReveal { animation: heroReveal 0.45s cubic-bezier(0.16, 1, 0.3, 1) both; }
 
-        /* İnce ve modern kaydırma çubuğu */
-        .soft-scroll::-webkit-scrollbar { width: 6px; }
+        .soft-scroll::-webkit-scrollbar { width: 6px; height: 6px; }
         .soft-scroll::-webkit-scrollbar-track { background: transparent; }
         .soft-scroll::-webkit-scrollbar-thumb { background: rgba(20, 20, 20, 0.14); border-radius: 9999px; }
         .soft-scroll::-webkit-scrollbar-thumb:hover { background: rgba(20, 20, 20, 0.26); }
@@ -116,85 +120,156 @@
     </script>
 
     <script type="text/babel" data-presets="react-classic">
-        const { useState, useEffect } = React;
+        const { useState, useEffect, useRef } = React;
 
-        const MAX_IMAGE_BYTES = 800 * 1024;
-        const getByteSize = (str) => new Blob([str]).size;
+        // Firestore 1 MiB belgesinde metin, meta veriler ve gelecek yorumlar için pay bırakacak şekilde toplam güvenli görsel bütçesi
+        const MAX_TOTAL_IMAGE_BYTES = 760 * 1024;
+        const MAX_DOC_SAFE_BYTES = 880 * 1024;
+        const MAX_PHOTOS_PER_POST = 10;
+
+        const getByteSize = (str) => new Blob([str || '']).size;
 
         const isSafeImageUrl = (url) => {
-            if (!url) return true;
+            if (!url || typeof url !== 'string') return false;
             const trimmed = url.trim();
             if (/^https?:\/\//i.test(trimmed)) return true;
             if (/^data:image\/(webp|jpeg|jpg|png|gif);base64,/i.test(trimmed)) return true;
             return false;
         };
 
-        const compressImageToBase64 = (file) => {
-            return new Promise((resolve, reject) => {
-                const reader = new FileReader();
-                reader.onerror = () => reject(new Error('Dosya okunamadı.'));
-                reader.onload = (event) => {
-                    const img = new Image();
-                    img.onerror = () => reject(new Error('Görsel işlenemedi.'));
-                    img.onload = () => {
-                        const canvas = document.createElement('canvas');
-                        const ctx = canvas.getContext('2d');
+        const isDataImage = (url) => typeof url === 'string' && /^data:image\//i.test(url);
 
-                        const testCanvas = document.createElement('canvas');
-                        testCanvas.width = 1;
-                        testCanvas.height = 1;
-                        const mimeType = testCanvas.toDataURL('image/webp').startsWith('data:image/webp')
-                            ? 'image/webp'
-                            : 'image/jpeg';
+        const getPostImages = (post) => {
+            if (!post) return [];
+            if (Array.isArray(post.images) && post.images.length > 0) {
+                const valid = post.images.filter(isSafeImageUrl);
+                if (valid.length > 0) return valid;
+            }
+            if (post.image && isSafeImageUrl(post.image)) {
+                return [post.image];
+            }
+            return [];
+        };
 
-                        let maxDim = 1600;
-                        let quality = 0.85;
-                        let result = '';
+        const getPreferredMimeType = () => {
+            const testCanvas = document.createElement('canvas');
+            testCanvas.width = 1;
+            testCanvas.height = 1;
+            return testCanvas.toDataURL('image/webp').startsWith('data:image/webp')
+                ? 'image/webp'
+                : 'image/jpeg';
+        };
 
-                        for (let attempt = 0; attempt < 8; attempt++) {
-                            let width = img.width;
-                            let height = img.height;
+        const readFileAsDataUrl = (file) => new Promise((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onerror = () => reject(new Error('Dosya okunamadı.'));
+            reader.onload = (event) => resolve(event.target.result);
+            reader.readAsDataURL(file);
+        });
 
-                            if (width > maxDim || height > maxDim) {
-                                if (width >= height) {
-                                    height = Math.round((height * maxDim) / width);
-                                    width = maxDim;
-                                } else {
-                                    width = Math.round((width * maxDim) / height);
-                                    height = maxDim;
-                                }
-                            }
+        const loadImageElement = (src) => new Promise((resolve, reject) => {
+            const img = new Image();
+            img.onerror = () => reject(new Error('Görsel işlenemedi.'));
+            img.onload = () => resolve(img);
+            img.src = src;
+        });
 
-                            canvas.width = width;
-                            canvas.height = height;
-                            ctx.clearRect(0, 0, width, height);
+        const compressSourceToTarget = async (source, targetBytes) => {
+            const dataUrl = typeof source === 'string' ? source : await readFileAsDataUrl(source);
+            const img = await loadImageElement(dataUrl);
+            const canvas = document.createElement('canvas');
+            const ctx = canvas.getContext('2d');
+            const mimeType = getPreferredMimeType();
 
-                            if (mimeType === 'image/jpeg') {
-                                ctx.fillStyle = '#FFFFFF';
-                                ctx.fillRect(0, 0, width, height);
-                            }
+            let maxDim = targetBytes < 90 * 1024 ? 1080 : targetBytes < 180 * 1024 ? 1280 : 1600;
+            let quality = 0.84;
+            let result = '';
 
-                            ctx.drawImage(img, 0, 0, width, height);
-                            result = canvas.toDataURL(mimeType, quality);
+            for (let attempt = 0; attempt < 12; attempt++) {
+                let width = img.width;
+                let height = img.height;
 
-                            if (getByteSize(result) <= MAX_IMAGE_BYTES) {
-                                return resolve(result);
-                            }
+                if (width > maxDim || height > maxDim) {
+                    if (width >= height) {
+                        height = Math.max(1, Math.round((height * maxDim) / width));
+                        width = maxDim;
+                    } else {
+                        width = Math.max(1, Math.round((width * maxDim) / height));
+                        height = maxDim;
+                    }
+                }
 
-                            quality = Math.max(0.4, quality - 0.12);
-                            maxDim = Math.round(maxDim * 0.8);
-                        }
+                canvas.width = width;
+                canvas.height = height;
+                ctx.clearRect(0, 0, width, height);
 
-                        if (getByteSize(result) <= MAX_IMAGE_BYTES) {
-                            resolve(result);
-                        } else {
-                            reject(new Error('Görsel sıkıştırılmasına rağmen veritabanı sınırının altına indirilemedi.'));
-                        }
-                    };
-                    img.src = event.target.result;
-                };
-                reader.readAsDataURL(file);
+                if (mimeType === 'image/jpeg') {
+                    ctx.fillStyle = '#FFFFFF';
+                    ctx.fillRect(0, 0, width, height);
+                }
+
+                ctx.drawImage(img, 0, 0, width, height);
+                result = canvas.toDataURL(mimeType, quality);
+
+                if (getByteSize(result) <= targetBytes) {
+                    return result;
+                }
+
+                if (quality > 0.42) {
+                    quality = Math.max(0.36, quality - 0.1);
+                } else {
+                    maxDim = Math.max(420, Math.round(maxDim * 0.78));
+                    quality = Math.max(0.32, quality - 0.04);
+                }
+            }
+
+            return result;
+        };
+
+        // Tüm görsellerin toplam boyutunu Firestore tek belge sınırının güvenle altında tutar
+        const fitImagesToBudget = async (imageList, maxBudgetBytes = MAX_TOTAL_IMAGE_BYTES) => {
+            const cleanList = imageList.map(u => (typeof u === 'string' ? u.trim() : '')).filter(isSafeImageUrl);
+            if (cleanList.length === 0) return [];
+
+            const urlBytes = cleanList.reduce((sum, item) => sum + (isDataImage(item) ? 0 : getByteSize(item) + 16), 0);
+            const dataIndices = [];
+            cleanList.forEach((item, idx) => {
+                if (isDataImage(item)) dataIndices.push(idx);
             });
+
+            if (dataIndices.length === 0) return cleanList;
+
+            // Kapak fotoğrafı aynı zamanda "image" alanında da saklanacağı için 1. fotoğrafın boyutunu iki kez hesaba katarız
+            const calcStoredBytes = (arr) => {
+                const listSum = arr.reduce((sum, item) => sum + getByteSize(item) + 16, 0);
+                const coverExtra = isDataImage(arr[0]) ? getByteSize(arr[0]) : 0;
+                return listSum + coverExtra;
+            };
+
+            let working = [...cleanList];
+            if (calcStoredBytes(working) <= maxBudgetBytes) {
+                return working;
+            }
+
+            const effectiveSlots = dataIndices.length + (isDataImage(working[0]) ? 1 : 0);
+            const availableForData = Math.max(80 * 1024, maxBudgetBytes - urlBytes);
+            let perImageTarget = Math.max(24 * 1024, Math.floor((availableForData * 0.94) / effectiveSlots));
+
+            for (let pass = 0; pass < 3; pass++) {
+                const next = [...working];
+                for (const idx of dataIndices) {
+                    if (getByteSize(next[idx]) > perImageTarget) {
+                        next[idx] = await compressSourceToTarget(next[idx], perImageTarget);
+                    }
+                }
+                working = next;
+                if (calcStoredBytes(working) <= maxBudgetBytes) {
+                    return working;
+                }
+                perImageTarget = Math.max(18 * 1024, Math.floor(perImageTarget * 0.78));
+            }
+
+            return working;
         };
 
         const Icons = {
@@ -208,14 +283,173 @@
             MessageCircle: () => <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/></svg>,
             User: () => <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>,
             Upload: () => <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>,
-            ChevronLeft: () => <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round"><polyline points="15 18 9 12 15 6"/></svg>,
-            ChevronRight: () => <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round"><polyline points="9 18 15 12 9 6"/></svg>,
+            ChevronLeft: () => <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.3" strokeLinecap="round" strokeLinejoin="round"><polyline points="15 18 9 12 15 6"/></svg>,
+            ChevronRight: () => <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.3" strokeLinecap="round" strokeLinejoin="round"><polyline points="9 18 15 12 9 6"/></svg>,
             Eye: () => <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>,
             Maximize: () => <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>,
             ImageIcon: () => <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="3" width="18" height="18" rx="3" ry="3"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>,
             FileText: () => <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>,
-            Grid: () => <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/></svg>
+            Grid: () => <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/></svg>,
+            Layers: () => <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round"><rect x="7" y="7" width="14" height="14" rx="2.5"/><path d="M5 17H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h11a2 2 0 0 1 2 2v1"/></svg>
         };
+
+        /* Instagram tarzı kaydırılabilir (swipe + oklar + nokta) fotoğraf galerisi */
+        function ImageCarousel({
+            images,
+            alt,
+            variant = 'card',
+            onFullscreen,
+            onCardClick
+        }) {
+            const [activeIndex, setActiveIndex] = useState(0);
+            const touchStartRef = useRef({ x: 0, y: 0, swiped: false });
+
+            useEffect(() => {
+                if (activeIndex >= images.length) {
+                    setActiveIndex(0);
+                }
+            }, [images.length, activeIndex]);
+
+            if (!images || images.length === 0) return null;
+
+            const isMulti = images.length > 1;
+            const isDetail = variant === 'detail';
+
+            const goPrev = (e) => {
+                if (e) e.stopPropagation();
+                setActiveIndex((prev) => Math.max(0, prev - 1));
+            };
+
+            const goNext = (e) => {
+                if (e) e.stopPropagation();
+                setActiveIndex((prev) => Math.min(images.length - 1, prev + 1));
+            };
+
+            const handleTouchStart = (e) => {
+                if (!isMulti) return;
+                const touch = e.touches[0];
+                touchStartRef.current = { x: touch.clientX, y: touch.clientY, swiped: false };
+            };
+
+            const handleTouchEnd = (e) => {
+                if (!isMulti) return;
+                const touch = e.changedTouches[0];
+                const dx = touch.clientX - touchStartRef.current.x;
+                const dy = touch.clientY - touchStartRef.current.y;
+
+                if (Math.abs(dx) > 40 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+                    touchStartRef.current.swiped = true;
+                    if (dx < 0 && activeIndex < images.length - 1) {
+                        setActiveIndex((prev) => prev + 1);
+                    } else if (dx > 0 && activeIndex > 0) {
+                        setActiveIndex((prev) => prev - 1);
+                    }
+                }
+            };
+
+            const handleContainerClick = (e) => {
+                if (touchStartRef.current.swiped) {
+                    touchStartRef.current.swiped = false;
+                    e.stopPropagation();
+                    return;
+                }
+                if (isDetail && onFullscreen) {
+                    onFullscreen(activeIndex);
+                } else if (onCardClick) {
+                    onCardClick();
+                }
+            };
+
+            return (
+                <div
+                    onTouchStart={handleTouchStart}
+                    onTouchEnd={handleTouchEnd}
+                    onClick={handleContainerClick}
+                    className={`relative w-full overflow-hidden select-none group/carousel ${
+                        isDetail
+                            ? 'rounded-2xl bg-[#f5f4f1] aspect-[4/3] sm:aspect-[16/11] cursor-pointer'
+                            : 'aspect-[4/3] rounded-2xl bg-neutral-100'
+                    }`}
+                >
+                    <div
+                        className="flex w-full h-full transition-transform duration-300 ease-out"
+                        style={{ transform: `translateX(-${activeIndex * 100}%)` }}
+                    >
+                        {images.map((src, idx) => (
+                            <div key={idx} className="w-full h-full shrink-0 flex items-center justify-center">
+                                <img
+                                    src={src}
+                                    alt={`${alt} (${idx + 1}/${images.length})`}
+                                    loading={idx === 0 ? 'lazy' : 'eager'}
+                                    draggable={false}
+                                    className={
+                                        isDetail
+                                            ? 'w-full h-full object-contain'
+                                            : 'w-full h-full object-cover transition-transform duration-500 ease-out group-hover:scale-[1.03]'
+                                    }
+                                />
+                            </div>
+                        ))}
+                    </div>
+
+                    {isMulti && (
+                        <div className="absolute top-2.5 left-2.5 bg-black/65 backdrop-blur-md text-white text-[11px] font-heading font-semibold px-2.5 py-1 rounded-full flex items-center gap-1.5 pointer-events-none">
+                            <Icons.Layers />
+                            <span>{activeIndex + 1}/{images.length}</span>
+                        </div>
+                    )}
+
+                    {onFullscreen && (
+                        <button
+                            onClick={(e) => { e.stopPropagation(); onFullscreen(activeIndex); }}
+                            aria-label="Tam ekran görüntüle"
+                            className={`absolute ${isDetail ? 'bottom-3 right-3 px-3 py-1.5 gap-1.5 text-xs font-heading font-medium' : 'top-2.5 right-2.5 w-8 h-8'} rounded-full bg-black/60 backdrop-blur-md text-white flex items-center justify-center opacity-90 lg:opacity-0 lg:group-hover/carousel:opacity-100 transition-opacity hover:bg-black z-10`}
+                        >
+                            <Icons.Maximize />
+                            {isDetail && <span>Tam Ekran</span>}
+                        </button>
+                    )}
+
+                    {isMulti && activeIndex > 0 && (
+                        <button
+                            onClick={goPrev}
+                            aria-label="Önceki fotoğraf"
+                            className={`absolute left-2.5 top-1/2 -translate-y-1/2 ${isDetail ? 'w-9 h-9' : 'w-8 h-8'} rounded-full bg-white/90 backdrop-blur-md text-neutral-900 shadow-md flex items-center justify-center opacity-90 lg:opacity-0 lg:group-hover/carousel:opacity-100 hover:bg-neutral-950 hover:text-white transition-all z-10`}
+                        >
+                            <Icons.ChevronLeft />
+                        </button>
+                    )}
+
+                    {isMulti && activeIndex < images.length - 1 && (
+                        <button
+                            onClick={goNext}
+                            aria-label="Sonraki fotoğraf"
+                            className={`absolute right-2.5 top-1/2 -translate-y-1/2 ${isDetail ? 'w-9 h-9' : 'w-8 h-8'} rounded-full bg-white/90 backdrop-blur-md text-neutral-900 shadow-md flex items-center justify-center opacity-90 lg:opacity-0 lg:group-hover/carousel:opacity-100 hover:bg-neutral-950 hover:text-white transition-all z-10`}
+                        >
+                            <Icons.ChevronRight />
+                        </button>
+                    )}
+
+                    {isMulti && (
+                        <div
+                            onClick={(e) => e.stopPropagation()}
+                            className="absolute bottom-2.5 left-1/2 -translate-x-1/2 flex items-center gap-1.5 bg-black/40 backdrop-blur-md px-2.5 py-1.5 rounded-full z-10"
+                        >
+                            {images.map((_, idx) => (
+                                <button
+                                    key={idx}
+                                    onClick={(e) => { e.stopPropagation(); setActiveIndex(idx); }}
+                                    aria-label={`Fotoğraf ${idx + 1}`}
+                                    className={`h-1.5 rounded-full transition-all duration-200 ${
+                                        idx === activeIndex ? 'w-4 bg-white' : 'w-1.5 bg-white/50 hover:bg-white/80'
+                                    }`}
+                                />
+                            ))}
+                        </div>
+                    )}
+                </div>
+            );
+        }
 
         function ModernBlog() {
             const [currentUser, setCurrentUser] = useState(null);
@@ -229,17 +463,20 @@
             const [loading, setLoading] = useState(true);
             const [showAddModal, setShowAddModal] = useState(false);
             const [editingPost, setEditingPost] = useState(null);
-            const [newPost, setNewPost] = useState({ title: '', content: '', image: '', isFeatured: false, showInFeed: true });
+            const [newPost, setNewPost] = useState({ title: '', content: '', images: [], isFeatured: false, showInFeed: true });
+            const [urlInput, setUrlInput] = useState('');
             const [commentText, setCommentText] = useState({});
-            const [uploadMode, setUploadMode] = useState('url');
+            const [uploadMode, setUploadMode] = useState('upload');
             const [isDragging, setIsDragging] = useState(false);
             const [isCompressing, setIsCompressing] = useState(false);
             const [isSubmitting, setIsSubmitting] = useState(false);
             const [expandedPost, setExpandedPost] = useState(null);
-            const [fullscreenImage, setFullscreenImage] = useState(null);
+            const [fullscreenGallery, setFullscreenGallery] = useState(null);
             const [replyingTo, setReplyingTo] = useState(null);
             const [replyText, setReplyText] = useState({});
             const [postFilter, setPostFilter] = useState('all');
+
+            const fullscreenTouchRef = useRef({ x: 0, y: 0 });
 
             useEffect(() => {
                 let unsubscribeUserDoc = null;
@@ -286,12 +523,19 @@
 
             useEffect(() => {
                 const handleKeyDown = (e) => {
+                    if (fullscreenGallery) {
+                        if (e.key === 'Escape') {
+                            setFullscreenGallery(null);
+                        } else if (e.key === 'ArrowRight') {
+                            setFullscreenGallery((prev) => prev && prev.index < prev.images.length - 1 ? { ...prev, index: prev.index + 1 } : prev);
+                        } else if (e.key === 'ArrowLeft') {
+                            setFullscreenGallery((prev) => prev && prev.index > 0 ? { ...prev, index: prev.index - 1 } : prev);
+                        }
+                        return;
+                    }
                     if (e.key !== 'Escape') return;
-                    if (fullscreenImage) {
-                        setFullscreenImage(null);
-                    } else if (showAddModal || editingPost) {
-                        setShowAddModal(false);
-                        setEditingPost(null);
+                    if (showAddModal || editingPost) {
+                        closePostModal();
                     } else if (showAuthModal) {
                         setShowAuthModal(false);
                         setAuthError('');
@@ -302,12 +546,12 @@
                 };
                 window.addEventListener('keydown', handleKeyDown);
                 return () => window.removeEventListener('keydown', handleKeyDown);
-            }, [fullscreenImage, showAddModal, editingPost, showAuthModal, expandedPost]);
+            }, [fullscreenGallery, showAddModal, editingPost, showAuthModal, expandedPost]);
 
             const featuredPosts = posts.filter(p => p.isFeatured);
             const feedPosts = posts.filter(p => p.showInFeed);
-            const photoFeedPosts = feedPosts.filter(p => p.image && isSafeImageUrl(p.image));
-            const textFeedPosts = feedPosts.filter(p => !p.image || !isSafeImageUrl(p.image));
+            const photoFeedPosts = feedPosts.filter(p => getPostImages(p).length > 0);
+            const textFeedPosts = feedPosts.filter(p => getPostImages(p).length === 0);
 
             const visibleFeedPosts =
                 postFilter === 'photos'
@@ -325,13 +569,26 @@
             }, [featuredPosts.length, currentSlide]);
 
             useEffect(() => {
-                if (featuredPosts.length > 1 && !isHeroPaused && !expandedPost && !showAddModal && !editingPost && !fullscreenImage) {
+                if (featuredPosts.length > 1 && !isHeroPaused && !expandedPost && !showAddModal && !editingPost && !fullscreenGallery) {
                     const timer = setInterval(() => {
                         setCurrentSlide((prev) => (prev + 1) % featuredPosts.length);
                     }, 4800);
                     return () => clearInterval(timer);
                 }
-            }, [featuredPosts.length, isHeroPaused, expandedPost, showAddModal, editingPost, fullscreenImage]);
+            }, [featuredPosts.length, isHeroPaused, expandedPost, showAddModal, editingPost, fullscreenGallery]);
+
+            const closePostModal = () => {
+                setShowAddModal(false);
+                setEditingPost(null);
+                setNewPost({ title: '', content: '', images: [], isFeatured: false, showInFeed: true });
+                setUrlInput('');
+                setUploadMode('upload');
+            };
+
+            const openFullscreen = (images, index = 0) => {
+                if (!images || images.length === 0) return;
+                setFullscreenGallery({ images, index: Math.min(Math.max(0, index), images.length - 1) });
+            };
 
             const handleAuth = async () => {
                 setAuthError('');
@@ -392,21 +649,86 @@
                 }
             };
 
-            const handleFileUpload = async (file) => {
-                if (!file || !file.type.startsWith('image/') || file.type === 'image/svg+xml') {
-                    alert('Lütfen geçerli bir resim dosyası seçin (JPG, PNG, WebP, GIF).');
+            const handleFilesUpload = async (fileList) => {
+                const files = Array.from(fileList || []);
+                if (files.length === 0) return;
+
+                const remainingSlots = MAX_PHOTOS_PER_POST - newPost.images.length;
+                if (remainingSlots <= 0) {
+                    alert(`Bir gönderiye en fazla ${MAX_PHOTOS_PER_POST} fotoğraf ekleyebilirsiniz.`);
                     return;
                 }
+
+                const validFiles = files.filter(
+                    (f) => f && f.type.startsWith('image/') && f.type !== 'image/svg+xml'
+                );
+
+                if (validFiles.length === 0) {
+                    alert('Lütfen geçerli resim dosyaları seçin (JPG, PNG, WebP, GIF).');
+                    return;
+                }
+
+                if (validFiles.length > remainingSlots) {
+                    alert(`En fazla ${MAX_PHOTOS_PER_POST} fotoğraf eklenebilir. İlk ${remainingSlots} fotoğraf alınıyor.`);
+                }
+
+                const selectedFiles = validFiles.slice(0, remainingSlots);
                 setIsCompressing(true);
+
                 try {
-                    const compressedImage = await compressImageToBase64(file);
-                    setNewPost((prev) => ({ ...prev, image: compressedImage }));
+                    const totalExpected = newPost.images.length + selectedFiles.length;
+                    const initialTarget = Math.max(
+                        45 * 1024,
+                        Math.floor((MAX_TOTAL_IMAGE_BYTES * 0.9) / Math.max(2, totalExpected + 1))
+                    );
+
+                    const compressedNew = [];
+                    for (const file of selectedFiles) {
+                        const compressed = await compressSourceToTarget(file, initialTarget);
+                        compressedNew.push(compressed);
+                    }
+
+                    const combined = [...newPost.images, ...compressedNew];
+                    const optimized = await fitImagesToBudget(combined, MAX_TOTAL_IMAGE_BYTES);
+                    setNewPost((prev) => ({ ...prev, images: optimized }));
                 } catch (error) {
-                    console.error('Görsel sıkıştırma hatası:', error);
-                    alert(error.message || 'Görsel yüklenirken bir hata oluştu.');
+                    console.error('Görsel işleme hatası:', error);
+                    alert(error.message || 'Görseller işlenirken bir hata oluştu.');
                 } finally {
                     setIsCompressing(false);
                 }
+            };
+
+            const handleAddImageUrl = () => {
+                const trimmed = urlInput.trim();
+                if (!trimmed) return;
+                if (newPost.images.length >= MAX_PHOTOS_PER_POST) {
+                    alert(`Bir gönderiye en fazla ${MAX_PHOTOS_PER_POST} fotoğraf ekleyebilirsiniz.`);
+                    return;
+                }
+                if (!/^https?:\/\//i.test(trimmed)) {
+                    alert('Lütfen geçerli bir görsel bağlantısı (https://...) girin.');
+                    return;
+                }
+                setNewPost((prev) => ({ ...prev, images: [...prev.images, trimmed] }));
+                setUrlInput('');
+            };
+
+            const handleRemoveImage = (index) => {
+                setNewPost((prev) => ({
+                    ...prev,
+                    images: prev.images.filter((_, i) => i !== index)
+                }));
+            };
+
+            const handleSetCoverImage = (index) => {
+                if (index === 0) return;
+                setNewPost((prev) => {
+                    const next = [...prev.images];
+                    const [picked] = next.splice(index, 1);
+                    next.unshift(picked);
+                    return { ...prev, images: next };
+                });
             };
 
             const handleDragOver = (e) => { e.preventDefault(); setIsDragging(true); };
@@ -414,8 +736,9 @@
             const handleDrop = (e) => {
                 e.preventDefault();
                 setIsDragging(false);
-                const file = e.dataTransfer.files[0];
-                if (file) handleFileUpload(file);
+                if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+                    handleFilesUpload(e.dataTransfer.files);
+                }
             };
 
             const handleLike = async (postId) => {
@@ -583,28 +906,49 @@
                 }
             };
 
+            const prepareImagesForSave = async (existingPost = null) => {
+                let pendingImages = [...newPost.images];
+                const pendingUrl = urlInput.trim();
+
+                if (pendingUrl) {
+                    if (!/^https?:\/\//i.test(pendingUrl)) {
+                        throw new Error('Lütfen geçerli bir görsel bağlantısı (https://...) girin.');
+                    }
+                    if (pendingImages.length < MAX_PHOTOS_PER_POST) {
+                        pendingImages.push(pendingUrl);
+                    }
+                }
+
+                const nonImageData = {
+                    title: newPost.title.trim(),
+                    content: newPost.content.trim(),
+                    comments: existingPost ? (existingPost.comments || []) : [],
+                    likes: existingPost ? (existingPost.likes || []) : []
+                };
+                const otherBytes = getByteSize(JSON.stringify(nonImageData)) + 4096;
+                const safeImageBudget = Math.min(
+                    MAX_TOTAL_IMAGE_BYTES,
+                    Math.max(120 * 1024, MAX_DOC_SAFE_BYTES - otherBytes)
+                );
+
+                return await fitImagesToBudget(pendingImages, safeImageBudget);
+            };
+
             const handleAddPost = async () => {
                 if (!currentUser?.isAdmin || isSubmitting || isCompressing) return;
                 if (!newPost.title.trim()) {
                     alert('Lütfen bir başlık girin.');
                     return;
                 }
-                const cleanImage = newPost.image ? newPost.image.trim() : '';
-                if (cleanImage && !isSafeImageUrl(cleanImage)) {
-                    alert('Lütfen geçerli bir görsel bağlantısı (https://...) girin.');
-                    return;
-                }
-                if (cleanImage && getByteSize(cleanImage) > MAX_IMAGE_BYTES) {
-                    alert('Görsel boyutu veritabanı sınırını aşıyor. Lütfen görseli Dosya Yükle alanından yeniden seçin.');
-                    return;
-                }
 
                 setIsSubmitting(true);
                 try {
+                    const finalImages = await prepareImagesForSave(null);
                     await db.collection('posts').add({
                         title: newPost.title.trim(),
                         content: newPost.content.trim(),
-                        image: cleanImage,
+                        image: finalImages[0] || '',
+                        images: finalImages,
                         isFeatured: Boolean(newPost.isFeatured),
                         showInFeed: Boolean(newPost.showInFeed),
                         authorId: currentUser.uid,
@@ -614,9 +958,7 @@
                         views: 0,
                         timestamp: firebase.firestore.FieldValue.serverTimestamp()
                     });
-                    setNewPost({ title: '', content: '', image: '', isFeatured: false, showInFeed: true });
-                    setShowAddModal(false);
-                    setUploadMode('url');
+                    closePostModal();
                 } catch (error) {
                     console.error('Gönderi yayınlama hatası:', error);
                     alert('Gönderi yayınlanamadı: ' + error.message);
@@ -631,28 +973,19 @@
                     alert('Lütfen bir başlık girin.');
                     return;
                 }
-                const cleanImage = newPost.image ? newPost.image.trim() : '';
-                if (cleanImage && !isSafeImageUrl(cleanImage)) {
-                    alert('Lütfen geçerli bir görsel bağlantısı (https://...) girin.');
-                    return;
-                }
-                if (cleanImage && getByteSize(cleanImage) > MAX_IMAGE_BYTES) {
-                    alert('Görsel boyutu veritabanı sınırını aşıyor. Lütfen görseli Dosya Yükle alanından yeniden seçin.');
-                    return;
-                }
 
                 setIsSubmitting(true);
                 try {
+                    const finalImages = await prepareImagesForSave(editingPost);
                     await db.collection('posts').doc(editingPost.id).update({
                         title: newPost.title.trim(),
                         content: newPost.content.trim(),
-                        image: cleanImage,
+                        image: finalImages[0] || '',
+                        images: finalImages,
                         isFeatured: Boolean(newPost.isFeatured),
                         showInFeed: Boolean(newPost.showInFeed)
                     });
-                    setEditingPost(null);
-                    setNewPost({ title: '', content: '', image: '', isFeatured: false, showInFeed: true });
-                    setUploadMode('url');
+                    closePostModal();
                 } catch (error) {
                     console.error('Gönderi güncelleme hatası:', error);
                     alert('Gönderi güncellenemedi: ' + error.message);
@@ -678,15 +1011,17 @@
             };
 
             const openEditModal = (post) => {
+                const imgs = getPostImages(post);
                 setEditingPost(post);
                 setNewPost({
                     title: post.title || '',
                     content: post.content || '',
-                    image: post.image || '',
+                    images: imgs,
                     isFeatured: Boolean(post.isFeatured),
                     showInFeed: Boolean(post.showInFeed)
                 });
-                setUploadMode(post.image && post.image.startsWith('data:image/') ? 'upload' : 'url');
+                setUrlInput('');
+                setUploadMode(imgs.some(isDataImage) || imgs.length === 0 ? 'upload' : 'url');
             };
 
             const nextSlide = () => { setCurrentSlide((prev) => (prev + 1) % featuredPosts.length); };
@@ -721,33 +1056,35 @@
             }
 
             const activeHeroPost = featuredPosts[currentSlide] || null;
-            const activeHeroImage = activeHeroPost && activeHeroPost.image && isSafeImageUrl(activeHeroPost.image) ? activeHeroPost.image : '';
+            const activeHeroImages = getPostImages(activeHeroPost);
+            const activeHeroCover = activeHeroImages[0] || '';
 
             return (
-                <div className="min-h-screen sand-canvas flex flex-col">
+                <div className="min-h-screen sand-canvas flex flex-col w-full overflow-x-hidden">
                     {/* Üst Menü */}
                     <header className="sticky top-0 z-40 bg-white/85 backdrop-blur-md border-b border-neutral-200/70">
-                        <div className="max-w-6xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between">
-                            <a href="#" onClick={(e) => { e.preventDefault(); window.scrollTo({ top: 0, behavior: 'smooth' }); }} className="text-xl font-heading font-bold tracking-tight text-neutral-950">
+                        <div className="max-w-6xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-3">
+                            <a href="#" onClick={(e) => { e.preventDefault(); window.scrollTo({ top: 0, behavior: 'smooth' }); }} className="text-lg sm:text-xl font-heading font-bold tracking-tight text-neutral-950 shrink-0">
                                 Blogum
                             </a>
-                            <div className="flex items-center gap-2.5 sm:gap-3">
+                            <div className="flex items-center gap-2 sm:gap-3 min-w-0">
                                 {currentUser ? (
                                     <>
-                                        <span className="hidden sm:inline-block text-sm text-neutral-600 px-3 py-1.5 rounded-full bg-neutral-100/80">
+                                        <span className="hidden sm:inline-block text-sm text-neutral-600 px-3 py-1.5 rounded-full bg-neutral-100/80 truncate max-w-[160px]">
                                             {currentUser.username}
                                         </span>
                                         {currentUser.isAdmin && (
                                             <button
-                                                onClick={() => setShowAddModal(true)}
-                                                className="flex items-center gap-1.5 bg-neutral-950 text-white text-sm font-medium px-4 py-2 rounded-full hover:bg-neutral-800 active:scale-[0.98] transition-all"
+                                                onClick={() => { setShowAddModal(true); setUploadMode('upload'); }}
+                                                className="flex items-center gap-1.5 bg-neutral-950 text-white text-xs sm:text-sm font-medium px-3.5 sm:px-4 py-2 rounded-full hover:bg-neutral-800 active:scale-[0.98] transition-all shrink-0"
                                             >
                                                 <Icons.Plus /> Yeni
                                             </button>
                                         )}
                                         <button
                                             onClick={() => auth.signOut()}
-                                            className="flex items-center gap-1.5 bg-white text-neutral-800 border border-neutral-200 text-sm font-medium px-4 py-2 rounded-full hover:bg-neutral-100 active:scale-[0.98] transition-all"
+                                            aria-label="Çıkış yap"
+                                            className="flex items-center gap-1.5 bg-white text-neutral-800 border border-neutral-200 text-xs sm:text-sm font-medium px-3 sm:px-4 py-2 rounded-full hover:bg-neutral-100 active:scale-[0.98] transition-all shrink-0"
                                         >
                                             <Icons.LogOut /> <span className="hidden sm:inline">Çıkış</span>
                                         </button>
@@ -755,7 +1092,7 @@
                                 ) : (
                                     <button
                                         onClick={() => { setShowAuthModal(true); setAuthMode('login'); setAuthError(''); }}
-                                        className="flex items-center gap-1.5 bg-neutral-950 text-white text-sm font-medium px-5 py-2 rounded-full hover:bg-neutral-800 active:scale-[0.98] transition-all"
+                                        className="flex items-center gap-1.5 bg-neutral-950 text-white text-xs sm:text-sm font-medium px-4 sm:px-5 py-2 rounded-full hover:bg-neutral-800 active:scale-[0.98] transition-all shrink-0"
                                     >
                                         <Icons.User /> Giriş
                                     </button>
@@ -767,49 +1104,55 @@
                     {/* Öne Çıkanlar — Vitrin / Reklam Panosu */}
                     {activeHeroPost && (
                         <section
-                            className="w-full pt-8 pb-12 px-4 sm:px-6"
+                            className="w-full pt-5 sm:pt-8 pb-8 sm:pb-12 px-4 sm:px-6"
                             onMouseEnter={() => setIsHeroPaused(true)}
                             onMouseLeave={() => setIsHeroPaused(false)}
                         >
                             <div className="max-w-6xl mx-auto">
-                                <div className="relative bg-white rounded-[2rem] border border-neutral-200/80 shadow-[0_24px_60px_-24px_rgba(0,0,0,0.09)] overflow-hidden">
+                                <div className="relative bg-white rounded-3xl sm:rounded-[2rem] border border-neutral-200/80 shadow-[0_24px_60px_-24px_rgba(0,0,0,0.09)] overflow-hidden">
                                     <div key={activeHeroPost.id} className="animate-heroReveal">
-                                        {activeHeroImage ? (
-                                            <div className="grid grid-cols-1 lg:grid-cols-12 min-h-[400px] lg:min-h-[440px]">
+                                        {activeHeroCover ? (
+                                            <div className="grid grid-cols-1 lg:grid-cols-12 lg:min-h-[430px]">
                                                 <div
-                                                    onClick={() => setFullscreenImage(activeHeroImage)}
-                                                    className="lg:col-span-7 bg-[#f6f5f2] relative flex items-center justify-center p-5 sm:p-8 cursor-pointer group overflow-hidden"
+                                                    onClick={() => openFullscreen(activeHeroImages, 0)}
+                                                    className="lg:col-span-7 bg-[#f6f5f2] relative flex items-center justify-center p-4 sm:p-7 aspect-[4/3] sm:aspect-[16/10] lg:aspect-auto cursor-pointer group overflow-hidden"
                                                 >
                                                     <img
-                                                        src={activeHeroImage}
+                                                        src={activeHeroCover}
                                                         alt={activeHeroPost.title}
-                                                        className="max-h-[340px] lg:max-h-[390px] w-auto max-w-full object-contain rounded-2xl shadow-[0_14px_35px_-12px_rgba(0,0,0,0.16)] transition-transform duration-500 ease-out group-hover:scale-[1.025]"
+                                                        className="max-h-full lg:max-h-[385px] w-auto max-w-full object-contain rounded-2xl shadow-[0_14px_35px_-12px_rgba(0,0,0,0.16)] transition-transform duration-500 ease-out group-hover:scale-[1.025]"
                                                     />
-                                                    <div className="absolute bottom-4 right-4 bg-black/70 backdrop-blur-md text-white text-xs font-heading font-medium px-3.5 py-2 rounded-full flex items-center gap-1.5 opacity-0 group-hover:opacity-100 transition-opacity">
-                                                        <Icons.Maximize /> Tam Ekran
+                                                    {activeHeroImages.length > 1 && (
+                                                        <div className="absolute top-3.5 left-3.5 bg-black/65 backdrop-blur-md text-white text-xs font-heading font-semibold px-3 py-1 rounded-full flex items-center gap-1.5">
+                                                            <Icons.Layers />
+                                                            <span>1/{activeHeroImages.length}</span>
+                                                        </div>
+                                                    )}
+                                                    <div className="absolute bottom-3.5 right-3.5 bg-black/70 backdrop-blur-md text-white text-xs font-heading font-medium px-3 py-1.5 rounded-full flex items-center gap-1.5 opacity-90 lg:opacity-0 lg:group-hover:opacity-100 transition-opacity">
+                                                        <Icons.Maximize /> <span className="hidden sm:inline">Tam Ekran</span>
                                                     </div>
                                                 </div>
 
-                                                <div className="lg:col-span-5 p-7 sm:p-10 lg:p-12 flex flex-col justify-between bg-white">
+                                                <div className="lg:col-span-5 p-6 sm:p-8 lg:p-11 flex flex-col justify-between bg-white">
                                                     <div>
-                                                        <div className="inline-flex items-center gap-2 text-[11px] font-heading font-semibold uppercase tracking-[0.18em] text-neutral-400 mb-4">
+                                                        <div className="inline-flex items-center gap-2 text-[11px] font-heading font-semibold uppercase tracking-[0.18em] text-neutral-400 mb-3 sm:mb-4">
                                                             <span className="w-1.5 h-1.5 rounded-full bg-neutral-900"></span>
                                                             Öne Çıkan
                                                         </div>
-                                                        <h2 className="text-3xl sm:text-4xl font-bold tracking-tight text-neutral-950 leading-[1.15] mb-4">
+                                                        <h2 className="text-2xl sm:text-3xl lg:text-4xl font-bold tracking-tight text-neutral-950 leading-[1.15] mb-3 sm:mb-4 break-words">
                                                             {activeHeroPost.title}
                                                         </h2>
                                                         {activeHeroPost.content && (
-                                                            <p className="text-neutral-600 text-base sm:text-[17px] leading-relaxed line-clamp-4">
+                                                            <p className="text-neutral-600 text-[15px] sm:text-base lg:text-[17px] leading-relaxed line-clamp-3 sm:line-clamp-4 break-words">
                                                                 {activeHeroPost.content}
                                                             </p>
                                                         )}
                                                     </div>
 
-                                                    <div className="pt-8 mt-6 border-t border-neutral-100 flex flex-wrap items-center gap-2.5">
+                                                    <div className="pt-5 sm:pt-7 mt-5 border-t border-neutral-100 flex flex-wrap items-center gap-2">
                                                         <button
                                                             onClick={() => toggleExpandPost(activeHeroPost.id)}
-                                                            className="bg-neutral-950 text-white text-sm font-medium px-5 py-2.5 rounded-full hover:bg-neutral-800 active:scale-[0.98] transition-all"
+                                                            className="bg-neutral-950 text-white text-xs sm:text-sm font-medium px-5 py-2.5 rounded-full hover:bg-neutral-800 active:scale-[0.98] transition-all"
                                                         >
                                                             İncele
                                                         </button>
@@ -817,13 +1160,13 @@
                                                             <>
                                                                 <button
                                                                     onClick={() => openEditModal(activeHeroPost)}
-                                                                    className="flex items-center gap-1.5 bg-neutral-100 text-neutral-900 text-sm font-medium px-4 py-2.5 rounded-full hover:bg-neutral-200 transition-colors"
+                                                                    className="flex items-center gap-1.5 bg-neutral-100 text-neutral-900 text-xs sm:text-sm font-medium px-3.5 sm:px-4 py-2.5 rounded-full hover:bg-neutral-200 transition-colors"
                                                                 >
                                                                     <Icons.Edit2 /> Düzenle
                                                                 </button>
                                                                 <button
                                                                     onClick={() => handleDeletePost(activeHeroPost.id)}
-                                                                    className="flex items-center gap-1.5 bg-neutral-100 text-neutral-700 text-sm font-medium px-4 py-2.5 rounded-full hover:bg-red-50 hover:text-red-600 transition-colors"
+                                                                    className="flex items-center gap-1.5 bg-neutral-100 text-neutral-700 text-xs sm:text-sm font-medium px-3.5 sm:px-4 py-2.5 rounded-full hover:bg-red-50 hover:text-red-600 transition-colors"
                                                                 >
                                                                     <Icons.Trash2 /> Sil
                                                                 </button>
@@ -833,23 +1176,23 @@
                                                 </div>
                                             </div>
                                         ) : (
-                                            <div className="px-8 sm:px-16 py-16 sm:py-20 text-center max-w-3xl mx-auto">
-                                                <div className="inline-flex items-center gap-2 text-[11px] font-heading font-semibold uppercase tracking-[0.18em] text-neutral-400 mb-4">
+                                            <div className="px-6 sm:px-14 py-12 sm:py-16 lg:py-20 text-center max-w-3xl mx-auto">
+                                                <div className="inline-flex items-center gap-2 text-[11px] font-heading font-semibold uppercase tracking-[0.18em] text-neutral-400 mb-3 sm:mb-4">
                                                     <span className="w-1.5 h-1.5 rounded-full bg-neutral-900"></span>
                                                     Öne Çıkan
                                                 </div>
-                                                <h2 className="text-3xl sm:text-5xl font-bold tracking-tight text-neutral-950 leading-[1.12] mb-5">
+                                                <h2 className="text-2xl sm:text-4xl lg:text-5xl font-bold tracking-tight text-neutral-950 leading-[1.15] mb-4 sm:mb-5 break-words">
                                                     {activeHeroPost.title}
                                                 </h2>
                                                 {activeHeroPost.content && (
-                                                    <p className="text-neutral-600 text-lg leading-relaxed mb-8 line-clamp-4">
+                                                    <p className="text-neutral-600 text-base sm:text-lg leading-relaxed mb-7 line-clamp-4 break-words">
                                                         {activeHeroPost.content}
                                                     </p>
                                                 )}
-                                                <div className="flex flex-wrap items-center justify-center gap-2.5">
+                                                <div className="flex flex-wrap items-center justify-center gap-2">
                                                     <button
                                                         onClick={() => toggleExpandPost(activeHeroPost.id)}
-                                                        className="bg-neutral-950 text-white text-sm font-medium px-6 py-2.5 rounded-full hover:bg-neutral-800 transition-all"
+                                                        className="bg-neutral-950 text-white text-xs sm:text-sm font-medium px-6 py-2.5 rounded-full hover:bg-neutral-800 transition-all"
                                                     >
                                                         Yazıyı Oku
                                                     </button>
@@ -857,13 +1200,13 @@
                                                         <>
                                                             <button
                                                                 onClick={() => openEditModal(activeHeroPost)}
-                                                                className="flex items-center gap-1.5 bg-neutral-100 text-neutral-900 text-sm font-medium px-4 py-2.5 rounded-full hover:bg-neutral-200 transition-colors"
+                                                                className="flex items-center gap-1.5 bg-neutral-100 text-neutral-900 text-xs sm:text-sm font-medium px-4 py-2.5 rounded-full hover:bg-neutral-200 transition-colors"
                                                             >
                                                                 <Icons.Edit2 /> Düzenle
                                                             </button>
                                                             <button
                                                                 onClick={() => handleDeletePost(activeHeroPost.id)}
-                                                                className="flex items-center gap-1.5 bg-neutral-100 text-neutral-700 text-sm font-medium px-4 py-2.5 rounded-full hover:bg-red-50 hover:text-red-600 transition-colors"
+                                                                className="flex items-center gap-1.5 bg-neutral-100 text-neutral-700 text-xs sm:text-sm font-medium px-4 py-2.5 rounded-full hover:bg-red-50 hover:text-red-600 transition-colors"
                                                             >
                                                                 <Icons.Trash2 /> Sil
                                                             </button>
@@ -879,14 +1222,14 @@
                                             <button
                                                 onClick={prevSlide}
                                                 aria-label="Önceki"
-                                                className="absolute left-3.5 top-1/2 -translate-y-1/2 w-10 h-10 rounded-full bg-white/90 backdrop-blur-md border border-neutral-200/80 text-neutral-900 shadow-sm flex items-center justify-center hover:bg-neutral-950 hover:text-white hover:border-neutral-950 transition-all z-20"
+                                                className="hidden sm:flex absolute left-3.5 top-1/2 -translate-y-1/2 w-10 h-10 rounded-full bg-white/90 backdrop-blur-md border border-neutral-200/80 text-neutral-900 shadow-sm items-center justify-center hover:bg-neutral-950 hover:text-white hover:border-neutral-950 transition-all z-20"
                                             >
                                                 <Icons.ChevronLeft />
                                             </button>
                                             <button
                                                 onClick={nextSlide}
                                                 aria-label="Sonraki"
-                                                className="absolute right-3.5 top-1/2 -translate-y-1/2 w-10 h-10 rounded-full bg-white/90 backdrop-blur-md border border-neutral-200/80 text-neutral-900 shadow-sm flex items-center justify-center hover:bg-neutral-950 hover:text-white hover:border-neutral-950 transition-all z-20"
+                                                className="hidden sm:flex absolute right-3.5 top-1/2 -translate-y-1/2 w-10 h-10 rounded-full bg-white/90 backdrop-blur-md border border-neutral-200/80 text-neutral-900 shadow-sm items-center justify-center hover:bg-neutral-950 hover:text-white hover:border-neutral-950 transition-all z-20"
                                             >
                                                 <Icons.ChevronRight />
                                             </button>
@@ -895,15 +1238,31 @@
                                 </div>
 
                                 {featuredPosts.length > 1 && (
-                                    <div className="flex items-center justify-center gap-2 mt-5">
-                                        {featuredPosts.map((post, index) => (
-                                            <button
-                                                key={post.id}
-                                                onClick={() => setCurrentSlide(index)}
-                                                aria-label={`Slayt ${index + 1}`}
-                                                className={`h-1.5 rounded-full transition-all duration-300 ${index === currentSlide ? 'w-8 bg-neutral-950' : 'w-2 bg-neutral-300 hover:bg-neutral-400'}`}
-                                            />
-                                        ))}
+                                    <div className="flex items-center justify-center gap-3 mt-4 sm:mt-5">
+                                        <button
+                                            onClick={prevSlide}
+                                            aria-label="Önceki slayt"
+                                            className="sm:hidden w-8 h-8 rounded-full bg-white/90 border border-neutral-200 text-neutral-900 flex items-center justify-center active:scale-95 transition-transform"
+                                        >
+                                            <Icons.ChevronLeft />
+                                        </button>
+                                        <div className="flex items-center gap-2">
+                                            {featuredPosts.map((post, index) => (
+                                                <button
+                                                    key={post.id}
+                                                    onClick={() => setCurrentSlide(index)}
+                                                    aria-label={`Slayt ${index + 1}`}
+                                                    className={`h-1.5 rounded-full transition-all duration-300 ${index === currentSlide ? 'w-8 bg-neutral-950' : 'w-2 bg-neutral-300 hover:bg-neutral-400'}`}
+                                                />
+                                            ))}
+                                        </div>
+                                        <button
+                                            onClick={nextSlide}
+                                            aria-label="Sonraki slayt"
+                                            className="sm:hidden w-8 h-8 rounded-full bg-white/90 border border-neutral-200 text-neutral-900 flex items-center justify-center active:scale-95 transition-transform"
+                                        >
+                                            <Icons.ChevronRight />
+                                        </button>
                                     </div>
                                 )}
                             </div>
@@ -911,18 +1270,18 @@
                     )}
 
                     {/* Gönderiler Bölümü */}
-                    <main className="max-w-6xl w-full mx-auto px-4 sm:px-6 pt-6 pb-24 flex-1">
-                        <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-5 mb-10">
+                    <main className="max-w-6xl w-full mx-auto px-4 sm:px-6 pt-4 sm:pt-6 pb-20 sm:pb-24 flex-1">
+                        <div className="flex flex-col md:flex-row md:items-end justify-between gap-4 sm:gap-5 mb-8 sm:mb-10">
                             <div>
                                 <h2 className="text-2xl sm:text-3xl font-bold tracking-tight text-neutral-950">Gönderiler</h2>
                                 <p className="text-sm text-neutral-500 mt-1">Fotoğraf kareleri ve notlar</p>
                             </div>
 
-                            {/* Kategori Filtre Menüsü */}
-                            <div className="inline-flex items-center p-1.5 rounded-full bg-white/80 backdrop-blur-sm border border-black/[0.07] shadow-[0_4px_20px_rgba(0,0,0,0.03)] self-start sm:self-auto">
+                            {/* Kategori Filtre Menüsü — Telefon, tablet ve bilgisayarda taşmayan uyumlu yapı */}
+                            <div className="grid grid-cols-3 sm:inline-flex items-center p-1 sm:p-1.5 rounded-full bg-white/80 backdrop-blur-sm border border-black/[0.07] shadow-[0_4px_20px_rgba(0,0,0,0.03)] w-full sm:w-auto">
                                 <button
                                     onClick={() => setPostFilter('all')}
-                                    className={`flex items-center gap-1.5 px-4 py-2 rounded-full text-sm font-medium transition-all duration-200 ${
+                                    className={`flex items-center justify-center gap-1 sm:gap-1.5 px-2.5 sm:px-4 py-2 rounded-full text-xs sm:text-sm font-medium transition-all duration-200 ${
                                         postFilter === 'all'
                                             ? 'bg-neutral-950 text-white shadow-sm'
                                             : 'text-neutral-600 hover:text-neutral-950'
@@ -930,27 +1289,27 @@
                                 >
                                     <Icons.Grid />
                                     <span>Tümü</span>
-                                    <span className={`text-xs px-1.5 py-0.5 rounded-full ${postFilter === 'all' ? 'bg-white/20 text-white' : 'bg-black/[0.05] text-neutral-500'}`}>
+                                    <span className={`text-[11px] sm:text-xs px-1.5 py-0.5 rounded-full ${postFilter === 'all' ? 'bg-white/20 text-white' : 'bg-black/[0.05] text-neutral-500'}`}>
                                         {feedPosts.length}
                                     </span>
                                 </button>
                                 <button
                                     onClick={() => setPostFilter('photos')}
-                                    className={`flex items-center gap-1.5 px-4 py-2 rounded-full text-sm font-medium transition-all duration-200 ${
+                                    className={`flex items-center justify-center gap-1 sm:gap-1.5 px-2.5 sm:px-4 py-2 rounded-full text-xs sm:text-sm font-medium transition-all duration-200 ${
                                         postFilter === 'photos'
                                             ? 'bg-neutral-950 text-white shadow-sm'
                                             : 'text-neutral-600 hover:text-neutral-950'
                                     }`}
                                 >
                                     <Icons.ImageIcon />
-                                    <span>Fotoğraflar</span>
-                                    <span className={`text-xs px-1.5 py-0.5 rounded-full ${postFilter === 'photos' ? 'bg-white/20 text-white' : 'bg-black/[0.05] text-neutral-500'}`}>
+                                    <span>Fotoğraf</span>
+                                    <span className={`text-[11px] sm:text-xs px-1.5 py-0.5 rounded-full ${postFilter === 'photos' ? 'bg-white/20 text-white' : 'bg-black/[0.05] text-neutral-500'}`}>
                                         {photoFeedPosts.length}
                                     </span>
                                 </button>
                                 <button
                                     onClick={() => setPostFilter('text')}
-                                    className={`flex items-center gap-1.5 px-4 py-2 rounded-full text-sm font-medium transition-all duration-200 ${
+                                    className={`flex items-center justify-center gap-1 sm:gap-1.5 px-2.5 sm:px-4 py-2 rounded-full text-xs sm:text-sm font-medium transition-all duration-200 ${
                                         postFilter === 'text'
                                             ? 'bg-neutral-950 text-white shadow-sm'
                                             : 'text-neutral-600 hover:text-neutral-950'
@@ -958,7 +1317,7 @@
                                 >
                                     <Icons.FileText />
                                     <span>Yazılar</span>
-                                    <span className={`text-xs px-1.5 py-0.5 rounded-full ${postFilter === 'text' ? 'bg-white/20 text-white' : 'bg-black/[0.05] text-neutral-500'}`}>
+                                    <span className={`text-[11px] sm:text-xs px-1.5 py-0.5 rounded-full ${postFilter === 'text' ? 'bg-white/20 text-white' : 'bg-black/[0.05] text-neutral-500'}`}>
                                         {textFeedPosts.length}
                                     </span>
                                 </button>
@@ -976,44 +1335,44 @@
                                 </p>
                             </div>
                         ) : postFilter === 'text' ? (
-                            /* Yazılar Sekmesi — 2 Sütunlu Rahat Okuma Kartları */
-                            <div key="grid-text" className="grid grid-cols-1 md:grid-cols-2 gap-6 animate-fadeUp">
+                            /* Yazılar Sekmesi — Rahat Okuma Kartları */
+                            <div key="grid-text" className="grid grid-cols-1 md:grid-cols-2 gap-5 sm:gap-6 animate-fadeUp">
                                 {visibleFeedPosts.map(post => (
                                     <article
                                         key={post.id}
                                         onClick={() => toggleExpandPost(post.id)}
-                                        className="bg-white/95 rounded-3xl border border-black/[0.06] p-7 shadow-[0_8px_30px_rgba(0,0,0,0.035)] hover:shadow-[0_18px_40px_rgba(0,0,0,0.075)] hover:-translate-y-1 transition-all duration-300 cursor-pointer flex flex-col justify-between"
+                                        className="bg-white/95 rounded-3xl border border-black/[0.06] p-6 sm:p-7 shadow-[0_8px_30px_rgba(0,0,0,0.035)] hover:shadow-[0_18px_40px_rgba(0,0,0,0.075)] hover:-translate-y-1 transition-all duration-300 cursor-pointer flex flex-col justify-between"
                                     >
                                         <div>
                                             <span className="inline-block text-[11px] font-heading font-semibold uppercase tracking-[0.14em] text-neutral-500 bg-neutral-100 px-3 py-1 rounded-full mb-4">
                                                 Yazı
                                             </span>
-                                            <h3 className="text-xl font-bold tracking-tight text-neutral-950 mb-3 leading-snug">
+                                            <h3 className="text-xl font-bold tracking-tight text-neutral-950 mb-3 leading-snug break-words">
                                                 {post.title}
                                             </h3>
                                             {post.content && (
-                                                <p className="text-neutral-600 text-[16px] leading-relaxed line-clamp-4">
+                                                <p className="text-neutral-600 text-[15px] sm:text-[16px] leading-relaxed line-clamp-4 break-words">
                                                     {post.content}
                                                 </p>
                                             )}
                                         </div>
 
-                                        <div className="pt-5 mt-6 border-t border-neutral-100 flex items-center justify-between text-xs text-neutral-500">
-                                            <div className="flex items-center gap-4">
+                                        <div className="pt-5 mt-6 border-t border-neutral-100 flex items-center justify-between gap-2 text-xs text-neutral-500">
+                                            <div className="flex items-center gap-3.5 sm:gap-4">
                                                 <span className="flex items-center gap-1.5"><Icons.Heart filled={currentUser && (post.likes || []).includes(currentUser.uid)} /> {(post.likes || []).length}</span>
                                                 <span className="flex items-center gap-1.5"><Icons.MessageCircle /> {(post.comments || []).length}</span>
                                                 <span className="flex items-center gap-1.5"><Icons.Eye /> {post.views || 0}</span>
                                             </div>
-                                            <span className="font-heading font-medium text-neutral-700">@{post.authorName}</span>
+                                            <span className="font-heading font-medium text-neutral-700 truncate max-w-[120px]">@{post.authorName}</span>
                                         </div>
                                     </article>
                                 ))}
                             </div>
                         ) : (
-                            /* Tümü ve Fotoğraflar — Satırda 3 Adet Ayrık Yuvarlatılmış 4:3 Kartlar */
-                            <div key={`grid-${postFilter}`} className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6 animate-fadeUp">
+                            /* Tümü ve Fotoğraflar — Mobil 1, Tablet 2, Bilgisayar 3 Sütunlu Ayrık Yuvarlatılmış 4:3 Kartlar */
+                            <div key={`grid-${postFilter}`} className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5 sm:gap-6 animate-fadeUp">
                                 {visibleFeedPosts.map(post => {
-                                    const safeImg = post.image && isSafeImageUrl(post.image) ? post.image : '';
+                                    const postImages = getPostImages(post);
                                     const isLiked = currentUser && (post.likes || []).includes(currentUser.uid);
 
                                     return (
@@ -1022,36 +1381,27 @@
                                             onClick={() => toggleExpandPost(post.id)}
                                             className="bg-white/95 rounded-3xl border border-black/[0.06] shadow-[0_8px_30px_rgba(0,0,0,0.035)] hover:shadow-[0_20px_42px_rgba(0,0,0,0.085)] hover:-translate-y-1 transition-all duration-300 overflow-hidden flex flex-col cursor-pointer group"
                                         >
-                                            {safeImg ? (
+                                            {postImages.length > 0 ? (
                                                 <div className="p-2.5 pb-0">
-                                                    <div className="relative aspect-[4/3] w-full overflow-hidden rounded-2xl bg-neutral-100">
-                                                        <img
-                                                            src={safeImg}
-                                                            alt={post.title}
-                                                            loading="lazy"
-                                                            className="w-full h-full object-cover transition-transform duration-500 ease-out group-hover:scale-[1.04]"
-                                                        />
-                                                        <button
-                                                            onClick={(e) => { e.stopPropagation(); setFullscreenImage(safeImg); }}
-                                                            aria-label="Tam ekran görüntüle"
-                                                            className="absolute top-2.5 right-2.5 w-8 h-8 rounded-full bg-black/60 backdrop-blur-md text-white flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity hover:bg-black"
-                                                        >
-                                                            <Icons.Maximize />
-                                                        </button>
-                                                    </div>
+                                                    <ImageCarousel
+                                                        images={postImages}
+                                                        alt={post.title}
+                                                        variant="card"
+                                                        onFullscreen={(idx) => openFullscreen(postImages, idx)}
+                                                    />
                                                 </div>
                                             ) : (
                                                 <div className="p-2.5 pb-0">
-                                                    <div className="aspect-[4/3] w-full rounded-2xl bg-[#161616] text-white p-6 flex flex-col justify-between transition-colors duration-300 group-hover:bg-neutral-900">
+                                                    <div className="aspect-[4/3] w-full rounded-2xl bg-[#161616] text-white p-5 sm:p-6 flex flex-col justify-between transition-colors duration-300 group-hover:bg-neutral-900">
                                                         <span className="self-start text-[10px] font-heading font-semibold uppercase tracking-[0.16em] text-neutral-300 bg-white/10 px-2.5 py-1 rounded-full">
                                                             Yazı
                                                         </span>
                                                         <div>
-                                                            <h3 className="text-xl font-bold tracking-tight leading-snug line-clamp-2 mb-2">
+                                                            <h3 className="text-lg sm:text-xl font-bold tracking-tight leading-snug line-clamp-2 mb-2 break-words">
                                                                 {post.title}
                                                             </h3>
                                                             {post.content && (
-                                                                <p className="text-sm text-neutral-300 leading-relaxed line-clamp-3">
+                                                                <p className="text-sm text-neutral-300 leading-relaxed line-clamp-3 break-words">
                                                                     {post.content}
                                                                 </p>
                                                             )}
@@ -1060,14 +1410,14 @@
                                                 </div>
                                             )}
 
-                                            <div className="p-5 flex-1 flex flex-col justify-between">
-                                                {safeImg ? (
+                                            <div className="p-4 sm:p-5 flex-1 flex flex-col justify-between">
+                                                {postImages.length > 0 ? (
                                                     <div className="mb-4">
-                                                        <h3 className="text-[17px] font-bold tracking-tight text-neutral-950 line-clamp-1 mb-1.5">
+                                                        <h3 className="text-base sm:text-[17px] font-bold tracking-tight text-neutral-950 line-clamp-1 mb-1.5 break-words">
                                                             {post.title}
                                                         </h3>
                                                         {post.content && (
-                                                            <p className="text-sm text-neutral-600 leading-relaxed line-clamp-2">
+                                                            <p className="text-sm text-neutral-600 leading-relaxed line-clamp-2 break-words">
                                                                 {post.content}
                                                             </p>
                                                         )}
@@ -1078,7 +1428,7 @@
                                                     </div>
                                                 )}
 
-                                                <div className="pt-3.5 border-t border-neutral-100 flex items-center justify-between text-xs text-neutral-500">
+                                                <div className="pt-3.5 border-t border-neutral-100 flex items-center justify-between gap-2 text-xs text-neutral-500">
                                                     <div className="flex items-center gap-3.5">
                                                         <span className={`flex items-center gap-1 ${isLiked ? 'text-neutral-950 font-semibold' : ''}`}>
                                                             <Icons.Heart filled={isLiked} /> {(post.likes || []).length}
@@ -1102,44 +1452,39 @@
                         )}
                     </main>
 
-                    {/* Gönderi Detay ve Yorumlar Penceresi */}
+                    {/* Gönderi Detay ve Yorumlar Penceresi — Mobil/Tablet ve Bilgisayar için ayrı akış optimizasyonu */}
                     {activeExpandedPost && (() => {
                         const post = activeExpandedPost;
-                        const safeImg = post.image && isSafeImageUrl(post.image) ? post.image : '';
+                        const postImages = getPostImages(post);
                         const isLiked = currentUser && (post.likes || []).includes(currentUser.uid);
 
                         return (
                             <div
-                                className="fixed inset-0 bg-black/60 backdrop-blur-sm z-50 flex items-center justify-center p-3 sm:p-6 animate-fadeIn"
+                                className="fixed inset-0 bg-black/60 backdrop-blur-sm z-50 flex items-center justify-center p-2.5 sm:p-5 animate-fadeIn"
                                 onClick={() => { setExpandedPost(null); setReplyingTo(null); }}
                             >
                                 <div
                                     onClick={(e) => e.stopPropagation()}
-                                    className="bg-white rounded-[2rem] shadow-2xl border border-black/10 max-w-5xl w-full max-h-[90vh] overflow-hidden flex flex-col lg:flex-row animate-modalIn relative"
+                                    className="bg-white rounded-3xl sm:rounded-[2rem] shadow-2xl border border-black/10 max-w-5xl w-full max-h-[92dvh] overflow-y-auto lg:overflow-hidden flex flex-col lg:flex-row animate-modalIn relative soft-scroll"
                                 >
                                     <button
                                         onClick={() => { setExpandedPost(null); setReplyingTo(null); }}
                                         aria-label="Kapat"
-                                        className="absolute top-4 right-4 z-20 w-9 h-9 rounded-full bg-white/90 backdrop-blur-md border border-neutral-200/80 text-neutral-700 hover:bg-neutral-950 hover:text-white hover:border-neutral-950 flex items-center justify-center transition-all shadow-sm"
+                                        className="fixed sm:absolute top-5 right-5 lg:top-4 lg:right-4 z-30 w-9 h-9 rounded-full bg-white/95 backdrop-blur-md border border-neutral-200/80 text-neutral-700 hover:bg-neutral-950 hover:text-white hover:border-neutral-950 flex items-center justify-center transition-all shadow-sm"
                                     >
                                         <Icons.X />
                                     </button>
 
-                                    {/* Sol Taraf: Görsel ve İçerik */}
-                                    <div className="flex-1 overflow-y-auto soft-scroll p-6 sm:p-8 bg-white">
-                                        {safeImg && (
-                                            <div
-                                                onClick={() => setFullscreenImage(safeImg)}
-                                                className="relative group rounded-2xl overflow-hidden bg-[#f5f4f1] mb-6 cursor-pointer flex items-center justify-center"
-                                            >
-                                                <img
-                                                    src={safeImg}
+                                    {/* Sol Taraf: Kaydırılabilir Galeri ve İçerik */}
+                                    <div className="lg:flex-1 lg:overflow-y-auto soft-scroll p-5 sm:p-7 lg:p-8 bg-white">
+                                        {postImages.length > 0 && (
+                                            <div className="mb-5 sm:mb-6">
+                                                <ImageCarousel
+                                                    images={postImages}
                                                     alt={post.title}
-                                                    className="w-full max-h-[420px] object-contain transition-transform duration-500 group-hover:scale-[1.02]"
+                                                    variant="detail"
+                                                    onFullscreen={(idx) => openFullscreen(postImages, idx)}
                                                 />
-                                                <div className="absolute bottom-3 right-3 bg-black/70 backdrop-blur-md text-white text-xs font-heading font-medium px-3 py-1.5 rounded-full flex items-center gap-1.5 opacity-0 group-hover:opacity-100 transition-opacity">
-                                                    <Icons.Maximize /> Tam Ekran
-                                                </div>
                                             </div>
                                         )}
 
@@ -1149,17 +1494,17 @@
                                             </span>
                                         </div>
 
-                                        <h3 className="text-2xl sm:text-3xl font-bold tracking-tight text-neutral-950 leading-snug mb-4">
+                                        <h3 className="text-xl sm:text-2xl lg:text-3xl font-bold tracking-tight text-neutral-950 leading-snug mb-3 sm:mb-4 break-words">
                                             {post.title}
                                         </h3>
 
                                         {post.content && (
-                                            <p className="text-neutral-700 text-[16px] leading-relaxed whitespace-pre-line mb-6">
+                                            <p className="text-neutral-700 text-[15px] sm:text-[16px] leading-relaxed whitespace-pre-line mb-6 break-words">
                                                 {post.content}
                                             </p>
                                         )}
 
-                                        <div className="flex flex-wrap items-center gap-2.5 pt-5 border-t border-neutral-100">
+                                        <div className="flex flex-wrap items-center gap-2 pt-4 sm:pt-5 border-t border-neutral-100">
                                             <button
                                                 onClick={() => handleLike(post.id)}
                                                 className={`flex items-center gap-1.5 text-sm font-heading font-medium px-4 py-2 rounded-full border transition-all ${
@@ -1208,14 +1553,14 @@
                                     </div>
 
                                     {/* Sağ Taraf: Yuvarlatılmış Yorumlar Alanı */}
-                                    <div className="lg:w-[390px] xl:w-[420px] bg-[#f7f4ee] border-t lg:border-t-0 lg:border-l border-black/[0.06] flex flex-col max-h-[45vh] lg:max-h-[90vh]">
-                                        <div className="px-6 py-5 border-b border-black/[0.06] pr-14">
+                                    <div className="lg:w-[390px] xl:w-[420px] bg-[#f7f4ee] border-t lg:border-t-0 lg:border-l border-black/[0.06] flex flex-col lg:max-h-[92dvh]">
+                                        <div className="px-5 sm:px-6 py-4 sm:py-5 border-b border-black/[0.06] lg:pr-14">
                                             <h4 className="text-base font-bold tracking-tight text-neutral-950">
                                                 Yorumlar <span className="text-neutral-500 font-medium">({(post.comments || []).length})</span>
                                             </h4>
                                         </div>
 
-                                        <div className="flex-1 overflow-y-auto soft-scroll p-5 space-y-3.5">
+                                        <div className="lg:flex-1 lg:overflow-y-auto soft-scroll p-4 sm:p-5 space-y-3.5">
                                             {(post.comments || []).length === 0 ? (
                                                 <div className="bg-white/70 rounded-2xl p-6 text-center text-sm text-neutral-500 border border-black/[0.04]">
                                                     Henüz yorum yapılmamış. İlk yorumu sen bırak.
@@ -1225,8 +1570,8 @@
                                                     <div key={comment.id} className="space-y-2">
                                                         <div className="bg-white rounded-2xl p-4 border border-black/[0.05] shadow-[0_2px_10px_rgba(0,0,0,0.02)]">
                                                             <div className="flex items-start justify-between gap-2 mb-1.5">
-                                                                <div className="flex flex-wrap items-center gap-2">
-                                                                    <span className="font-heading font-semibold text-sm text-neutral-950">{comment.username}</span>
+                                                                <div className="flex flex-wrap items-center gap-2 min-w-0">
+                                                                    <span className="font-heading font-semibold text-sm text-neutral-950 break-words">{comment.username}</span>
                                                                     {comment.isAdminFavorite && (
                                                                         <span className="text-[11px] font-heading font-medium text-amber-700 bg-amber-50 border border-amber-200/80 px-2 py-0.5 rounded-full">
                                                                             ★ Favori
@@ -1252,7 +1597,7 @@
                                                                     </div>
                                                                 )}
                                                             </div>
-                                                            <p className="text-neutral-700 text-[15px] leading-relaxed">{comment.text}</p>
+                                                            <p className="text-neutral-700 text-[15px] leading-relaxed break-words">{comment.text}</p>
                                                             {currentUser && (
                                                                 <button
                                                                     onClick={() => setReplyingTo(replyingTo === comment.id ? null : comment.id)}
@@ -1264,18 +1609,18 @@
                                                         </div>
 
                                                         {(comment.replies || []).length > 0 && (
-                                                            <div className="ml-4 pl-3 border-l-2 border-black/[0.08] space-y-2">
+                                                            <div className="ml-3 sm:ml-4 pl-3 border-l-2 border-black/[0.08] space-y-2">
                                                                 {comment.replies.map(reply => (
                                                                     <div key={reply.id} className="bg-[#efeae0]/80 rounded-2xl px-3.5 py-2.5 text-sm border border-black/[0.04]">
                                                                         <div className="flex items-start justify-between gap-2">
-                                                                            <div className="flex-1">
+                                                                            <div className="flex-1 min-w-0">
                                                                                 <div className="flex items-center gap-1.5 mb-0.5">
-                                                                                    <span className="font-heading font-semibold text-xs text-neutral-950">{reply.username}</span>
+                                                                                    <span className="font-heading font-semibold text-xs text-neutral-950 break-words">{reply.username}</span>
                                                                                     {reply.isAdminFavorite && (
                                                                                         <span className="text-[10px] font-heading font-medium text-amber-700">★</span>
                                                                                     )}
                                                                                 </div>
-                                                                                <p className="text-neutral-700 leading-relaxed">{reply.text}</p>
+                                                                                <p className="text-neutral-700 leading-relaxed break-words">{reply.text}</p>
                                                                             </div>
                                                                             {currentUser?.isAdmin && (
                                                                                 <div className="flex items-center gap-1 shrink-0">
@@ -1300,7 +1645,7 @@
                                                         )}
 
                                                         {replyingTo === comment.id && currentUser && (
-                                                            <div className="ml-4 flex items-center gap-2 pt-1">
+                                                            <div className="ml-3 sm:ml-4 flex items-center gap-1.5 sm:gap-2 pt-1">
                                                                 <input
                                                                     type="text"
                                                                     maxLength={1000}
@@ -1308,18 +1653,18 @@
                                                                     onChange={(e) => setReplyText({ ...replyText, [`${post.id}-${comment.id}`]: e.target.value })}
                                                                     onKeyDown={(e) => e.key === 'Enter' && handleReply(post.id, comment.id)}
                                                                     placeholder="Yanıt yaz..."
-                                                                    className="flex-1 px-4 py-2 text-sm bg-white border border-black/10 rounded-full focus:outline-none focus:ring-2 focus:ring-neutral-900"
+                                                                    className="flex-1 min-w-0 px-3.5 py-2 text-sm bg-white border border-black/10 rounded-full focus:outline-none focus:ring-2 focus:ring-neutral-900"
                                                                     autoFocus
                                                                 />
                                                                 <button
                                                                     onClick={() => handleReply(post.id, comment.id)}
-                                                                    className="bg-neutral-950 text-white px-4 py-2 rounded-full hover:bg-neutral-800 transition-colors text-xs font-medium"
+                                                                    className="bg-neutral-950 text-white px-3.5 py-2 rounded-full hover:bg-neutral-800 transition-colors text-xs font-medium shrink-0"
                                                                 >
                                                                     Gönder
                                                                 </button>
                                                                 <button
                                                                     onClick={() => setReplyingTo(null)}
-                                                                    className="bg-white text-neutral-600 border border-black/10 px-3 py-2 rounded-full hover:bg-neutral-100 transition-colors text-xs font-medium"
+                                                                    className="bg-white text-neutral-600 border border-black/10 px-3 py-2 rounded-full hover:bg-neutral-100 transition-colors text-xs font-medium shrink-0"
                                                                 >
                                                                     İptal
                                                                 </button>
@@ -1330,7 +1675,7 @@
                                             )}
                                         </div>
 
-                                        <div className="p-4 bg-white/90 border-t border-black/[0.06]">
+                                        <div className="sticky bottom-0 p-3.5 sm:p-4 bg-white/95 backdrop-blur-md border-t border-black/[0.06]">
                                             {currentUser ? (
                                                 <div className="flex items-center gap-2">
                                                     <input
@@ -1340,11 +1685,11 @@
                                                         onChange={(e) => setCommentText({ ...commentText, [post.id]: e.target.value })}
                                                         onKeyDown={(e) => e.key === 'Enter' && handleComment(post.id)}
                                                         placeholder="Yorum ekle..."
-                                                        className="flex-1 px-4 py-2.5 text-sm bg-[#f7f4ee] border border-transparent focus:bg-white focus:border-neutral-300 rounded-full focus:outline-none transition-all"
+                                                        className="flex-1 min-w-0 px-4 py-2.5 text-sm bg-[#f7f4ee] border border-transparent focus:bg-white focus:border-neutral-300 rounded-full focus:outline-none transition-all"
                                                     />
                                                     <button
                                                         onClick={() => handleComment(post.id)}
-                                                        className="bg-neutral-950 text-white text-sm font-medium px-5 py-2.5 rounded-full hover:bg-neutral-800 active:scale-[0.98] transition-all"
+                                                        className="bg-neutral-950 text-white text-sm font-medium px-4 sm:px-5 py-2.5 rounded-full hover:bg-neutral-800 active:scale-[0.98] transition-all shrink-0"
                                                     >
                                                         Gönder
                                                     </button>
@@ -1364,25 +1709,90 @@
                         );
                     })()}
 
-                    {/* Tam Ekran Görsel */}
-                    {fullscreenImage && (
+                    {/* Tam Ekran Çoklu Görsel Galerisi */}
+                    {fullscreenGallery && (
                         <div
-                            className="fixed inset-0 bg-black/95 backdrop-blur-sm z-[70] flex items-center justify-center p-4 animate-fadeIn"
-                            onClick={() => setFullscreenImage(null)}
+                            className="fixed inset-0 bg-black/95 backdrop-blur-sm z-[70] flex items-center justify-center p-3 sm:p-6 animate-fadeIn select-none"
+                            onClick={() => setFullscreenGallery(null)}
+                            onTouchStart={(e) => {
+                                const t = e.touches[0];
+                                fullscreenTouchRef.current = { x: t.clientX, y: t.clientY };
+                            }}
+                            onTouchEnd={(e) => {
+                                if (fullscreenGallery.images.length <= 1) return;
+                                const t = e.changedTouches[0];
+                                const dx = t.clientX - fullscreenTouchRef.current.x;
+                                const dy = t.clientY - fullscreenTouchRef.current.y;
+                                if (Math.abs(dx) > 40 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+                                    if (dx < 0 && fullscreenGallery.index < fullscreenGallery.images.length - 1) {
+                                        setFullscreenGallery((prev) => ({ ...prev, index: prev.index + 1 }));
+                                    } else if (dx > 0 && fullscreenGallery.index > 0) {
+                                        setFullscreenGallery((prev) => ({ ...prev, index: prev.index - 1 }));
+                                    }
+                                }
+                            }}
                         >
+                            {fullscreenGallery.images.length > 1 && (
+                                <div className="absolute top-5 left-5 bg-white/15 backdrop-blur-md text-white text-xs font-heading font-semibold px-3.5 py-1.5 rounded-full">
+                                    {fullscreenGallery.index + 1} / {fullscreenGallery.images.length}
+                                </div>
+                            )}
+
                             <button
-                                className="absolute top-5 right-5 w-11 h-11 rounded-full bg-white/10 hover:bg-white/20 text-white flex items-center justify-center transition-colors"
-                                onClick={() => setFullscreenImage(null)}
+                                className="absolute top-4 right-4 sm:top-5 sm:right-5 w-11 h-11 rounded-full bg-white/15 hover:bg-white/25 text-white flex items-center justify-center transition-colors z-20"
+                                onClick={() => setFullscreenGallery(null)}
                                 aria-label="Tam ekranı kapat"
                             >
                                 <Icons.X />
                             </button>
+
+                            {fullscreenGallery.images.length > 1 && fullscreenGallery.index > 0 && (
+                                <button
+                                    onClick={(e) => {
+                                        e.stopPropagation();
+                                        setFullscreenGallery((prev) => ({ ...prev, index: prev.index - 1 }));
+                                    }}
+                                    aria-label="Önceki fotoğraf"
+                                    className="absolute left-3 sm:left-6 top-1/2 -translate-y-1/2 w-11 h-11 rounded-full bg-white/15 hover:bg-white/30 text-white flex items-center justify-center transition-colors z-20"
+                                >
+                                    <Icons.ChevronLeft />
+                                </button>
+                            )}
+
+                            {fullscreenGallery.images.length > 1 && fullscreenGallery.index < fullscreenGallery.images.length - 1 && (
+                                <button
+                                    onClick={(e) => {
+                                        e.stopPropagation();
+                                        setFullscreenGallery((prev) => ({ ...prev, index: prev.index + 1 }));
+                                    }}
+                                    aria-label="Sonraki fotoğraf"
+                                    className="absolute right-3 sm:right-6 top-1/2 -translate-y-1/2 w-11 h-11 rounded-full bg-white/15 hover:bg-white/30 text-white flex items-center justify-center transition-colors z-20"
+                                >
+                                    <Icons.ChevronRight />
+                                </button>
+                            )}
+
                             <img
-                                src={fullscreenImage}
+                                src={fullscreenGallery.images[fullscreenGallery.index]}
                                 alt="Tam Ekran"
-                                className="max-w-full max-h-[90vh] object-contain rounded-2xl shadow-2xl"
+                                className="max-w-full max-h-[82dvh] sm:max-h-[86dvh] object-contain rounded-2xl shadow-2xl"
                                 onClick={(e) => e.stopPropagation()}
                             />
+
+                            {fullscreenGallery.images.length > 1 && (
+                                <div
+                                    onClick={(e) => e.stopPropagation()}
+                                    className="absolute bottom-5 left-1/2 -translate-x-1/2 flex items-center gap-2 bg-white/15 backdrop-blur-md px-3.5 py-2 rounded-full"
+                                >
+                                    {fullscreenGallery.images.map((_, idx) => (
+                                        <button
+                                            key={idx}
+                                            onClick={() => setFullscreenGallery((prev) => ({ ...prev, index: idx }))}
+                                            className={`h-1.5 rounded-full transition-all ${idx === fullscreenGallery.index ? 'w-5 bg-white' : 'w-1.5 bg-white/45 hover:bg-white/80'}`}
+                                        />
+                                    ))}
+                                </div>
+                            )}
                         </div>
                     )}
 
@@ -1394,7 +1804,7 @@
                         >
                             <div
                                 onClick={(e) => e.stopPropagation()}
-                                className="bg-white rounded-[2rem] p-7 sm:p-8 max-w-md w-full shadow-2xl border border-black/5 animate-modalIn"
+                                className="bg-white rounded-3xl sm:rounded-[2rem] p-6 sm:p-8 max-w-md w-full max-h-[90dvh] overflow-y-auto soft-scroll shadow-2xl border border-black/5 animate-modalIn"
                             >
                                 <div className="flex items-center justify-between mb-6">
                                     <h2 className="text-2xl font-bold tracking-tight text-neutral-950">
@@ -1460,29 +1870,19 @@
                     {/* Yeni Gönderi / Düzenleme Penceresi */}
                     {(showAddModal || editingPost) && currentUser?.isAdmin && (
                         <div
-                            className="fixed inset-0 bg-black/55 backdrop-blur-sm flex items-center justify-center z-[60] p-4 animate-fadeIn"
-                            onClick={() => {
-                                setShowAddModal(false);
-                                setEditingPost(null);
-                                setNewPost({ title: '', content: '', image: '', isFeatured: false, showInFeed: true });
-                                setUploadMode('url');
-                            }}
+                            className="fixed inset-0 bg-black/55 backdrop-blur-sm flex items-center justify-center z-[60] p-3 sm:p-4 animate-fadeIn"
+                            onClick={closePostModal}
                         >
                             <div
                                 onClick={(e) => e.stopPropagation()}
-                                className="bg-white rounded-[2rem] p-7 sm:p-8 max-w-2xl w-full max-h-[90vh] overflow-y-auto soft-scroll shadow-2xl border border-black/5 animate-modalIn"
+                                className="bg-white rounded-3xl sm:rounded-[2rem] p-5 sm:p-8 max-w-2xl w-full max-h-[90dvh] overflow-y-auto soft-scroll shadow-2xl border border-black/5 animate-modalIn"
                             >
-                                <div className="flex items-center justify-between mb-6">
-                                    <h2 className="text-2xl font-bold tracking-tight text-neutral-950">
+                                <div className="flex items-center justify-between mb-5 sm:mb-6">
+                                    <h2 className="text-xl sm:text-2xl font-bold tracking-tight text-neutral-950">
                                         {editingPost ? 'Gönderiyi Düzenle' : 'Yeni Gönderi'}
                                     </h2>
                                     <button
-                                        onClick={() => {
-                                            setShowAddModal(false);
-                                            setEditingPost(null);
-                                            setNewPost({ title: '', content: '', image: '', isFeatured: false, showInFeed: true });
-                                            setUploadMode('url');
-                                        }}
+                                        onClick={closePostModal}
                                         className="w-9 h-9 rounded-full bg-neutral-100 text-neutral-600 hover:bg-neutral-200 flex items-center justify-center transition-colors"
                                     >
                                         <Icons.X />
@@ -1501,7 +1901,7 @@
                                         value={newPost.content}
                                         onChange={(e) => setNewPost({ ...newPost, content: e.target.value })}
                                         placeholder="İçerik"
-                                        className="w-full px-4 py-3 text-sm bg-neutral-50 border border-neutral-200 rounded-2xl focus:bg-white focus:outline-none focus:ring-2 focus:ring-neutral-900 h-36 resize-y transition-all"
+                                        className="w-full px-4 py-3 text-sm bg-neutral-50 border border-neutral-200 rounded-2xl focus:bg-white focus:outline-none focus:ring-2 focus:ring-neutral-900 h-32 sm:h-36 resize-y transition-all"
                                     />
 
                                     <div className="flex flex-wrap gap-3 bg-[#f7f4ee] p-4 rounded-2xl">
@@ -1525,29 +1925,45 @@
                                         </label>
                                     </div>
 
-                                    <div className="inline-flex p-1 bg-neutral-100 rounded-full">
-                                        <button
-                                            onClick={() => setUploadMode('url')}
-                                            className={`px-4 py-1.5 text-sm font-medium rounded-full transition-all ${uploadMode === 'url' ? 'bg-neutral-950 text-white shadow-sm' : 'text-neutral-600 hover:text-neutral-950'}`}
-                                        >
-                                            URL
-                                        </button>
-                                        <button
-                                            onClick={() => setUploadMode('upload')}
-                                            className={`px-4 py-1.5 text-sm font-medium rounded-full transition-all ${uploadMode === 'upload' ? 'bg-neutral-950 text-white shadow-sm' : 'text-neutral-600 hover:text-neutral-950'}`}
-                                        >
-                                            Dosya Yükle
-                                        </button>
+                                    <div className="flex flex-wrap items-center justify-between gap-2">
+                                        <div className="inline-flex p-1 bg-neutral-100 rounded-full">
+                                            <button
+                                                onClick={() => setUploadMode('upload')}
+                                                className={`px-4 py-1.5 text-xs sm:text-sm font-medium rounded-full transition-all ${uploadMode === 'upload' ? 'bg-neutral-950 text-white shadow-sm' : 'text-neutral-600 hover:text-neutral-950'}`}
+                                            >
+                                                Dosya Yükle
+                                            </button>
+                                            <button
+                                                onClick={() => setUploadMode('url')}
+                                                className={`px-4 py-1.5 text-xs sm:text-sm font-medium rounded-full transition-all ${uploadMode === 'url' ? 'bg-neutral-950 text-white shadow-sm' : 'text-neutral-600 hover:text-neutral-950'}`}
+                                            >
+                                                URL
+                                            </button>
+                                        </div>
+                                        <span className="text-xs font-heading text-neutral-500">
+                                            {newPost.images.length} / {MAX_PHOTOS_PER_POST} fotoğraf
+                                        </span>
                                     </div>
 
                                     {uploadMode === 'url' && (
-                                        <input
-                                            type="text"
-                                            value={newPost.image.startsWith('data:image/') ? '' : newPost.image}
-                                            onChange={(e) => setNewPost({ ...newPost, image: e.target.value })}
-                                            placeholder="Görsel URL (https://...)"
-                                            className="w-full px-4 py-3 text-sm bg-neutral-50 border border-neutral-200 rounded-2xl focus:bg-white focus:outline-none focus:ring-2 focus:ring-neutral-900 transition-all"
-                                        />
+                                        <div className="flex items-center gap-2">
+                                            <input
+                                                type="text"
+                                                value={urlInput}
+                                                onChange={(e) => setUrlInput(e.target.value)}
+                                                onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); handleAddImageUrl(); } }}
+                                                placeholder="Görsel URL (https://...)"
+                                                className="flex-1 min-w-0 px-4 py-3 text-sm bg-neutral-50 border border-neutral-200 rounded-2xl focus:bg-white focus:outline-none focus:ring-2 focus:ring-neutral-900 transition-all"
+                                            />
+                                            <button
+                                                type="button"
+                                                onClick={handleAddImageUrl}
+                                                disabled={newPost.images.length >= MAX_PHOTOS_PER_POST}
+                                                className="bg-neutral-950 text-white text-sm font-medium px-5 py-3 rounded-2xl hover:bg-neutral-800 transition-colors disabled:opacity-40 shrink-0"
+                                            >
+                                                Ekle
+                                            </button>
+                                        </div>
                                     )}
 
                                     {uploadMode === 'upload' && (
@@ -1555,18 +1971,21 @@
                                             onDragOver={handleDragOver}
                                             onDragLeave={handleDragLeave}
                                             onDrop={handleDrop}
-                                            className={`border-2 border-dashed rounded-3xl p-8 text-center transition-colors ${isDragging ? 'border-neutral-950 bg-neutral-50' : 'border-neutral-200 bg-neutral-50/50'}`}
+                                            className={`border-2 border-dashed rounded-3xl p-6 sm:p-8 text-center transition-colors ${isDragging ? 'border-neutral-950 bg-neutral-50' : 'border-neutral-200 bg-neutral-50/50'}`}
                                         >
                                             <div className="text-neutral-400 mb-3 flex justify-center"><Icons.Upload /></div>
-                                            <p className="text-sm text-neutral-700 font-medium mb-1">Fotoğrafı buraya sürükleyin</p>
-                                            <p className="text-xs text-neutral-400 mb-4">JPG, PNG, WebP veya GIF</p>
+                                            <p className="text-sm text-neutral-700 font-medium mb-1">Fotoğrafları buraya sürükleyin</p>
+                                            <p className="text-xs text-neutral-400 mb-4">Birden fazla seçebilirsiniz • İlk fotoğraf kapak olur</p>
                                             <label className="bg-neutral-950 text-white text-sm font-medium px-5 py-2.5 rounded-full cursor-pointer hover:bg-neutral-800 transition-colors inline-block">
-                                                Dosya Seç
+                                                Fotoğraf Seç
                                                 <input
                                                     type="file"
+                                                    multiple
                                                     accept="image/jpeg,image/png,image/webp,image/gif"
                                                     onChange={(e) => {
-                                                        if (e.target.files[0]) handleFileUpload(e.target.files[0]);
+                                                        if (e.target.files && e.target.files.length > 0) {
+                                                            handleFilesUpload(e.target.files);
+                                                        }
                                                         e.target.value = '';
                                                     }}
                                                     className="hidden"
@@ -1575,15 +1994,39 @@
                                         </div>
                                     )}
 
-                                    {newPost.image && isSafeImageUrl(newPost.image) && (
-                                        <div className="relative rounded-2xl overflow-hidden bg-neutral-100">
-                                            <img src={newPost.image} alt="Önizleme" className="w-full max-h-64 object-cover" />
-                                            <button
-                                                onClick={() => setNewPost({ ...newPost, image: '' })}
-                                                className="absolute top-3 right-3 w-8 h-8 rounded-full bg-black/70 text-white flex items-center justify-center hover:bg-red-600 transition-colors"
-                                            >
-                                                <Icons.X />
-                                            </button>
+                                    {newPost.images.length > 0 && (
+                                        <div className="space-y-2.5">
+                                            <p className="text-xs text-neutral-500 font-heading">
+                                                Seçilen Fotoğraflar (İlk fotoğraf kapak olarak görünür)
+                                            </p>
+                                            <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+                                                {newPost.images.map((imgSrc, idx) => (
+                                                    <div key={idx} className="relative aspect-[4/3] rounded-2xl overflow-hidden bg-neutral-100 border border-black/[0.06] group">
+                                                        <img src={imgSrc} alt={`Önizleme ${idx + 1}`} className="w-full h-full object-cover" />
+                                                        {idx === 0 ? (
+                                                            <span className="absolute top-2 left-2 bg-neutral-950/85 text-white text-[10px] font-heading font-semibold px-2.5 py-1 rounded-full">
+                                                                Kapak
+                                                            </span>
+                                                        ) : (
+                                                            <button
+                                                                type="button"
+                                                                onClick={() => handleSetCoverImage(idx)}
+                                                                className="absolute bottom-2 left-2 bg-white/90 hover:bg-neutral-950 hover:text-white text-neutral-900 text-[10px] font-heading font-semibold px-2.5 py-1 rounded-full shadow-sm transition-colors"
+                                                            >
+                                                                Kapak Yap
+                                                            </button>
+                                                        )}
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => handleRemoveImage(idx)}
+                                                            aria-label="Fotoğrafı kaldır"
+                                                            className="absolute top-2 right-2 w-7 h-7 rounded-full bg-black/70 text-white flex items-center justify-center hover:bg-red-600 transition-colors"
+                                                        >
+                                                            <Icons.X />
+                                                        </button>
+                                                    </div>
+                                                ))}
+                                            </div>
                                         </div>
                                     )}
 
@@ -1592,7 +2035,7 @@
                                         disabled={isSubmitting || isCompressing}
                                         className="w-full bg-neutral-950 text-white text-sm font-medium py-3.5 rounded-full hover:bg-neutral-800 active:scale-[0.99] transition-all disabled:opacity-50"
                                     >
-                                        {isCompressing ? 'Görsel sıkıştırılıyor...' : isSubmitting ? 'Kaydediliyor...' : (editingPost ? 'Güncelle' : 'Yayınla')}
+                                        {isCompressing ? 'Fotoğraflar optimize ediliyor...' : isSubmitting ? 'Kaydediliyor...' : (editingPost ? 'Güncelle' : 'Yayınla')}
                                     </button>
                                 </div>
                             </div>
