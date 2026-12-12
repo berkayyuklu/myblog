@@ -9,9 +9,69 @@
       gtag('js', new Date());
       gtag('config', 'G-DRQNTPPRFH');
     </script>
+
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-    <title>Berkay Yüklü | Blog</title>
+
+    <!-- Temel SEO Etiketleri -->
+    <title>Berkay Yüklü | Kişisel Blog</title>
+    <meta name="description" content="Berkay Yüklü'nün kişisel blogu. Fotoğraf kareleri, Eskişehir notları, gezi yazıları ve günlük paylaşımlar — bydesign.com.tr">
+    <meta name="keywords" content="Berkay Yüklü, Berkay Yüklü blog, bydesign, bydesign.com.tr, kişisel blog, fotoğrafçılık, Eskişehir">
+    <meta name="author" content="Berkay Yüklü">
+    <meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1">
+    <link rel="canonical" href="https://bydesign.com.tr/">
+
+    <!-- Open Graph (WhatsApp, LinkedIn, Instagram vb. paylaşım önizlemeleri) -->
+    <meta property="og:type" content="website">
+    <meta property="og:locale" content="tr_TR">
+    <meta property="og:site_name" content="Berkay Yüklü">
+    <meta property="og:title" content="Berkay Yüklü | Kişisel Blog">
+    <meta property="og:description" content="Berkay Yüklü'nün kişisel blogu. Fotoğraf kareleri, Eskişehir notları ve yazılar.">
+    <meta property="og:url" content="https://bydesign.com.tr/">
+
+    <!-- Twitter / X Kartı -->
+    <meta name="twitter:card" content="summary">
+    <meta name="twitter:title" content="Berkay Yüklü | Kişisel Blog">
+    <meta name="twitter:description" content="Berkay Yüklü'nün kişisel blogu. Fotoğraf kareleri, Eskişehir notları ve yazılar.">
+
+    <!-- Google Yapısal Veri (Schema.org JSON-LD) -->
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@graph": [
+        {
+          "@type": "Person",
+          "@id": "https://bydesign.com.tr/#person",
+          "name": "Berkay Yüklü",
+          "url": "https://bydesign.com.tr/"
+        },
+        {
+          "@type": "WebSite",
+          "@id": "https://bydesign.com.tr/#website",
+          "url": "https://bydesign.com.tr/",
+          "name": "Berkay Yüklü",
+          "alternateName": "bydesign.com.tr",
+          "description": "Berkay Yüklü'nün kişisel blogu. Fotoğraf kareleri ve notlar.",
+          "inLanguage": "tr-TR",
+          "publisher": {
+            "@id": "https://bydesign.com.tr/#person"
+          }
+        },
+        {
+          "@type": "Blog",
+          "@id": "https://bydesign.com.tr/#blog",
+          "url": "https://bydesign.com.tr/",
+          "name": "Berkay Yüklü | Kişisel Blog",
+          "description": "Fotoğraf kareleri, Eskişehir notları ve kişisel yazılar.",
+          "inLanguage": "tr-TR",
+          "author": {
+            "@id": "https://bydesign.com.tr/#person"
+          }
+        }
+      ]
+    }
+    </script>
+
     <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-app-compat.js"></script>
     <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore-compat.js"></script>
     <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-auth-compat.js"></script>
@@ -102,7 +162,13 @@
     </style>
 </head>
 <body>
-    <div id="root"></div>
+    <!-- React yüklenene kadar arama motoru botlarının okuyacağı temiz başlangıç içeriği -->
+    <div id="root">
+        <main style="min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;padding:24px;background:#ffffff;color:#141414;">
+            <h1 style="font-size:22px;font-weight:700;margin:0 0 8px 0;">Berkay Yüklü | Kişisel Blog</h1>
+            <p style="font-size:15px;color:#737373;margin:0;max-width:480px;">Berkay Yüklü'nün fotoğraf kareleri, Eskişehir notları ve kişisel yazıları yükleniyor...</p>
+        </main>
+    </div>
 
     <script>
         const firebaseConfig = {
